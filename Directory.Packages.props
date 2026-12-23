@@ -1,0 +1,39 @@
+<Project>
+  <PropertyGroup>
+    <ManagePackageVersionsCentrally>true</ManagePackageVersionsCentrally>
+    <CentralPackageTransitivePinningEnabled>true</CentralPackageTransitivePinningEnabled>
+  </PropertyGroup>
+  <ItemGroup>
+    <!-- Microsoft Agent Framework (hybrid with extern/a2a-dotnet preview5) -->
+    <PackageVersion Include="Microsoft.Agents.AI" Version="1.29.0" />
+    <PackageVersion Include="Microsoft.Agents.AI.A2A" Version="1.29.0-rc1" />
+    <PackageVersion Include="Microsoft.Agents.AI.Hosting.A2A" Version="1.29.0-preview.261207.1" />
+    <PackageVersion Include="Microsoft.Agents.AI.Hosting.A2A.AspNetCore" Version="1.29.0-preview.261207.1" />
+    <PackageVersion Include="Microsoft.Agents.AI.Mcp" Version="1.29.0-alpha.261207.1" />
+    <PackageVersion Include="Microsoft.Agents.AI.AgentHooks" Version="1.29.0-alpha.261207.1" />
+
+    <!-- Explicit transitive pins aligning extern/a2a-dotnet, MAF, and security patches -->
+    <PackageVersion Include="Microsoft.Extensions.AI.Abstractions" Version="11.0.1" />
+    <PackageVersion Include="System.Text.Json" Version="11.0.1" />
+    <PackageVersion Include="YamlDotNet" Version="18.1.2" />
+
+    <!-- MCP SDK (pinned to 2.4.0 to match Microsoft.Agents.AI.Mcp -> ModelContextProtocol.Extensions.Tasks 2.4.0) -->
+    <PackageVersion Include="ModelContextProtocol" Version="2.4.0" />
+    <PackageVersion Include="ModelContextProtocol.AspNetCore" Version="2.4.0" />
+
+    <!-- Data -->
+    <PackageVersion Include="Npgsql" Version="10.0.4" />
+
+    <!-- OpenTelemetry -->
+    <PackageVersion Include="OpenTelemetry.Exporter.OpenTelemetryProtocol" Version="1.22.0" />
+    <PackageVersion Include="OpenTelemetry.Extensions.Hosting" Version="1.22.0" />
+    <PackageVersion Include="OpenTelemetry.Instrumentation.AspNetCore" Version="1.22.0" />
+    <PackageVersion Include="OpenTelemetry.Instrumentation.Http" Version="1.22.0" />
+    <PackageVersion Include="OpenTelemetry.Instrumentation.Runtime" Version="1.22.0" />
+
+    <!-- Testing -->
+    <PackageVersion Include="Microsoft.NET.Test.Sdk" Version="18.13.0" />
+    <PackageVersion Include="xunit" Version="2.9.3" />
+    <PackageVersion Include="xunit.runner.visualstudio" Version="4.0.2" />
+  </ItemGroup>
+</Project>

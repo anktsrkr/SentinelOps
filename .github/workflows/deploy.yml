@@ -1,0 +1,299 @@
+name: Build & Deploy SentinelOps
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-main
+  cancel-in-progress: false
+
+env:
+  DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+  DOTNET_NOLOGO: "1"
+  SOLUTION: SentinelOps.slnx
+
+jobs:
+  build-and-test:
+    name: Build, Test & Publish
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository with submodules
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Setup .NET 10 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+
+      - name: Restore
+        run: dotnet restore "${{ env.SOLUTION }}" -p:WarningsNotAsErrors=NU1903
+
+      - name: Build (Release)
+        run: dotnet build "${{ env.SOLUTION }}" -c Release --no-restore -p:WarningsNotAsErrors=NU1903
+
+      - name: Run smoke tests
+        run: dotnet test tests/SentinelOps.Smoke.Tests/SentinelOps.Smoke.Tests.csproj -c Release --no-build --verbosity normal
+
+      - name: Publish 4 hosts (framework-dependent)
+        run: |
+          dotnet publish src/hosts/SentinelOps.Host.Web/SentinelOps.Host.Web.csproj -c Release --no-restore --no-self-contained -p:WarningsNotAsErrors=NU1903 -o artifacts/web
+          dotnet publish src/hosts/SentinelOps.Host.Agents/SentinelOps.Host.Agents.csproj -c Release --no-restore --no-self-contained -p:WarningsNotAsErrors=NU1903 -o artifacts/agents
+          dotnet publish src/hosts/SentinelOps.Host.Mcp/SentinelOps.Host.Mcp.csproj -c Release --no-restore --no-self-contained -p:WarningsNotAsErrors=NU1903 -o artifacts/mcp
+          dotnet publish src/hosts/SentinelOps.Host.Checkout/SentinelOps.Host.Checkout.csproj -c Release --no-restore --no-self-contained -p:WarningsNotAsErrors=NU1903 -o artifacts/checkout
+
+      - name: Upload published host artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: published-hosts
+          path: artifacts/
+          retention-days: 3
+
+  deploy:
+    name: Deploy (${{ matrix.host }})
+    needs: build-and-test
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - host: web
+            url: ${{ vars.WEB_BASE_URL }}
+            ftp_server_secret: MONSTER_WEB_FTP_SERVER
+            ftp_user_secret: MONSTER_WEB_FTP_USER
+            ftp_password_secret: MONSTER_WEB_FTP_PASSWORD
+          - host: agents
+            url: ${{ vars.AGENTS_BASE_URL }}
+            ftp_server_secret: MONSTER_AGENTS_FTP_SERVER
+            ftp_user_secret: MONSTER_AGENTS_FTP_USER
+            ftp_password_secret: MONSTER_AGENTS_FTP_PASSWORD
+          - host: mcp
+            url: ${{ vars.MCP_BASE_URL }}
+            ftp_server_secret: MONSTER_MCP_FTP_SERVER
+            ftp_user_secret: MONSTER_MCP_FTP_USER
+            ftp_password_secret: MONSTER_MCP_FTP_PASSWORD
+          - host: checkout
+            url: ${{ vars.CHECKOUT_BASE_URL }}
+            ftp_server_secret: MONSTER_CHECKOUT_FTP_SERVER
+            ftp_user_secret: MONSTER_CHECKOUT_FTP_USER
+            ftp_password_secret: MONSTER_CHECKOUT_FTP_PASSWORD
+    steps:
+      - name: Download published host artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: published-hosts
+          path: artifacts/
+
+      - name: Inject host-scoped appsettings.Production.json (zero ambient authority)
+        env:
+          TARGET_HOST: ${{ matrix.host }}
+          NEON_DATABASE_URL: ${{ secrets.NEON_DATABASE_URL }}
+          UPSTASH_REDIS_REST_URL: ${{ secrets.UPSTASH_REDIS_REST_URL }}
+          UPSTASH_REDIS_REST_TOKEN: ${{ secrets.UPSTASH_REDIS_REST_TOKEN }}
+          GRAFANA_OTLP_ENDPOINT: ${{ secrets.GRAFANA_OTLP_ENDPOINT }}
+          GRAFANA_OTLP_AUTH_HEADER: ${{ secrets.GRAFANA_OTLP_AUTH_HEADER }}
+          GRAFANA_API_TOKEN: ${{ secrets.GRAFANA_API_TOKEN }}
+          GRAFANA_WEBHOOK_SECRET: ${{ secrets.GRAFANA_WEBHOOK_SECRET }}
+          OTEL_EXPORTER_OTLP_PROTOCOL: ${{ vars.OTEL_EXPORTER_OTLP_PROTOCOL }}
+          WEB_BASE_URL: ${{ vars.WEB_BASE_URL }}
+          AGENTS_BASE_URL: ${{ vars.AGENTS_BASE_URL }}
+          MCP_BASE_URL: ${{ vars.MCP_BASE_URL }}
+          CHECKOUT_BASE_URL: ${{ vars.CHECKOUT_BASE_URL }}
+          GRAFANA_URL: ${{ vars.GRAFANA_URL }}
+          VITE_CLERK_PUBLISHABLE_KEY: ${{ vars.VITE_CLERK_PUBLISHABLE_KEY }}
+        run: |
+          set -euo pipefail
+          OUT="artifacts/${TARGET_HOST}/appsettings.Production.json"
+          case "${TARGET_HOST}" in
+            web)
+              jq -n \
+                --arg neon "$NEON_DATABASE_URL" \
+                --arg upstash_url "$UPSTASH_REDIS_REST_URL" \
+                --arg upstash_tok "$UPSTASH_REDIS_REST_TOKEN" \
+                --arg otlp_ep "$GRAFANA_OTLP_ENDPOINT" \
+                --arg otlp_auth "$GRAFANA_OTLP_AUTH_HEADER" \
+                --arg otlp_proto "$OTEL_EXPORTER_OTLP_PROTOCOL" \
+                --arg wh_secret "$GRAFANA_WEBHOOK_SECRET" \
+                --arg web_url "$WEB_BASE_URL" \
+                --arg agents_url "$AGENTS_BASE_URL" \
+                --arg mcp_url "$MCP_BASE_URL" \
+                --arg checkout_url "$CHECKOUT_BASE_URL" \
+                --arg grafana_url "$GRAFANA_URL" \
+                --arg clerk_pk "$VITE_CLERK_PUBLISHABLE_KEY" \
+                '{
+                  NEON_DATABASE_URL: $neon,
+                  UPSTASH_REDIS_REST_URL: $upstash_url,
+                  UPSTASH_REDIS_REST_TOKEN: $upstash_tok,
+                  GRAFANA_OTLP_ENDPOINT: $otlp_ep,
+                  GRAFANA_OTLP_AUTH_HEADER: $otlp_auth,
+                  OTEL_EXPORTER_OTLP_PROTOCOL: $otlp_proto,
+                  GRAFANA_WEBHOOK_SECRET: $wh_secret,
+                  WEB_BASE_URL: $web_url,
+                  AGENTS_BASE_URL: $agents_url,
+                  MCP_BASE_URL: $mcp_url,
+                  CHECKOUT_BASE_URL: $checkout_url,
+                  GRAFANA_URL: $grafana_url,
+                  VITE_CLERK_PUBLISHABLE_KEY: $clerk_pk
+                }' > "$OUT"
+              ;;
+            agents)
+              jq -n \
+                --arg upstash_url "$UPSTASH_REDIS_REST_URL" \
+                --arg upstash_tok "$UPSTASH_REDIS_REST_TOKEN" \
+                --arg otlp_ep "$GRAFANA_OTLP_ENDPOINT" \
+                --arg otlp_auth "$GRAFANA_OTLP_AUTH_HEADER" \
+                --arg otlp_proto "$OTEL_EXPORTER_OTLP_PROTOCOL" \
+                --arg mcp_url "$MCP_BASE_URL" \
+                '{
+                  UPSTASH_REDIS_REST_URL: $upstash_url,
+                  UPSTASH_REDIS_REST_TOKEN: $upstash_tok,
+                  GRAFANA_OTLP_ENDPOINT: $otlp_ep,
+                  GRAFANA_OTLP_AUTH_HEADER: $otlp_auth,
+                  OTEL_EXPORTER_OTLP_PROTOCOL: $otlp_proto,
+                  MCP_BASE_URL: $mcp_url
+                }' > "$OUT"
+              ;;
+            mcp)
+              jq -n \
+                --arg grafana_tok "$GRAFANA_API_TOKEN" \
+                --arg otlp_ep "$GRAFANA_OTLP_ENDPOINT" \
+                --arg otlp_auth "$GRAFANA_OTLP_AUTH_HEADER" \
+                --arg otlp_proto "$OTEL_EXPORTER_OTLP_PROTOCOL" \
+                --arg grafana_url "$GRAFANA_URL" \
+                --arg checkout_url "$CHECKOUT_BASE_URL" \
+                '{
+                  GRAFANA_API_TOKEN: $grafana_tok,
+                  GRAFANA_OTLP_ENDPOINT: $otlp_ep,
+                  GRAFANA_OTLP_AUTH_HEADER: $otlp_auth,
+                  OTEL_EXPORTER_OTLP_PROTOCOL: $otlp_proto,
+                  GRAFANA_URL: $grafana_url,
+                  CHECKOUT_BASE_URL: $checkout_url
+                }' > "$OUT"
+              ;;
+            checkout)
+              jq -n \
+                --arg neon "$NEON_DATABASE_URL" \
+                --arg otlp_ep "$GRAFANA_OTLP_ENDPOINT" \
+                --arg otlp_auth "$GRAFANA_OTLP_AUTH_HEADER" \
+                --arg otlp_proto "$OTEL_EXPORTER_OTLP_PROTOCOL" \
+                '{
+                  NEON_DATABASE_URL: $neon,
+                  GRAFANA_OTLP_ENDPOINT: $otlp_ep,
+                  GRAFANA_OTLP_AUTH_HEADER: $otlp_auth,
+                  OTEL_EXPORTER_OTLP_PROTOCOL: $otlp_proto
+                }' > "$OUT"
+              ;;
+            *)
+              echo "Unknown host: ${TARGET_HOST}" >&2
+              exit 1
+              ;;
+          esac
+          echo "Generated appsettings.Production.json for ${TARGET_HOST} (keys: $(jq -r 'keys | join(", ")' "$OUT"))"
+
+      - name: Install lftp
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq lftp
+
+      - name: Deploy to MonsterASP.NET /wwwroot via lftp
+        env:
+          TARGET_HOST: ${{ matrix.host }}
+          FTP_SERVER: ${{ secrets[matrix.ftp_server_secret] }}
+          FTP_USER: ${{ secrets[matrix.ftp_user_secret] }}
+          FTP_PASSWORD: ${{ secrets[matrix.ftp_password_secret] }}
+        run: |
+          set -euo pipefail
+          if [ -z "$FTP_SERVER" ] || [ -z "$FTP_USER" ] || [ -z "$FTP_PASSWORD" ]; then
+            echo "Missing FTP credentials for ${TARGET_HOST}" >&2
+            exit 1
+          fi
+
+          # Strip scheme prefix if secret includes ftp://
+          SERVER_HOST="${FTP_SERVER#ftp://}"
+          SERVER_HOST="${SERVER_HOST#ftps://}"
+          SERVER_HOST="${SERVER_HOST%/}"
+
+          printf '<!doctype html><title>Deploying</title><body>SentinelOps %s is updating...</body>\n' "$TARGET_HOST" > /tmp/app_offline.htm
+
+          # Step 1: upload app_offline.htm so IIS In-Process releases DLL locks cleanly
+          LFTP_PASSWORD="$FTP_PASSWORD" lftp -u "$FTP_USER" --env-password -e "
+            set cmd:fail-exit true;
+            set ftp:ssl-allow true;
+            set ssl:verify-certificate false;
+            set net:max-retries 3;
+            set net:timeout 25;
+            cd /wwwroot;
+            put /tmp/app_offline.htm -o app_offline.htm;
+            bye
+          " "ftp://${SERVER_HOST}:21"
+
+          sleep 3
+
+          # Step 2: mirror publish directory (excluding app_offline.htm so it stays up during copy)
+          LFTP_PASSWORD="$FTP_PASSWORD" lftp -u "$FTP_USER" --env-password -e "
+            set cmd:fail-exit true;
+            set ftp:ssl-allow true;
+            set ssl:verify-certificate false;
+            set net:max-retries 3;
+            set net:timeout 30;
+            mirror --reverse --delete --verbose=1 --parallel=4 --exclude-glob app_offline.htm --exclude-glob logs/ --exclude-glob .well-known/ artifacts/${TARGET_HOST} /wwwroot;
+            rm -f /wwwroot/app_offline.htm;
+            bye
+          " "ftp://${SERVER_HOST}:21"
+
+  smoke-check:
+    name: Live Smoke Checks
+    needs: deploy
+    runs-on: ubuntu-latest
+    steps:
+      - name: Probe /health, /health/db, and /health/redis across all 4 sites
+        env:
+          WEB_BASE_URL: ${{ vars.WEB_BASE_URL }}
+          AGENTS_BASE_URL: ${{ vars.AGENTS_BASE_URL }}
+          MCP_BASE_URL: ${{ vars.MCP_BASE_URL }}
+          CHECKOUT_BASE_URL: ${{ vars.CHECKOUT_BASE_URL }}
+        run: |
+          set -euo pipefail
+          sleep 5
+
+          probe_required() {
+            local name="$1"
+            local url="$2"
+            echo "=== ${name}: ${url} ==="
+            for attempt in 1 2 3 4 5; do
+              if body=$(curl -sS -m 20 -w "\nHTTP_STATUS:%{http_code}" "$url" 2>&1); then
+                code=$(echo "$body" | sed -n 's/^HTTP_STATUS://p')
+                echo "$body"
+                if [ "$code" = "200" ]; then
+                  return 0
+                fi
+              else
+                echo "$body"
+              fi
+              echo "Attempt ${attempt} failed; waiting 5s..."
+              sleep 5
+            done
+            echo "FAILED required probe: ${name} (${url})" >&2
+            return 1
+          }
+
+          probe_diagnostic() {
+            local name="$1"
+            local url="$2"
+            echo "=== ${name} (diagnostic): ${url} ==="
+            curl -sS -m 25 -w "\nHTTP_STATUS:%{http_code}\n" "$url" || true
+          }
+
+          probe_required "web/health" "${WEB_BASE_URL%/}/health"
+          probe_required "agents/health" "${AGENTS_BASE_URL%/}/health"
+          probe_required "mcp/health" "${MCP_BASE_URL%/}/health"
+          probe_required "checkout/health" "${CHECKOUT_BASE_URL%/}/health"
+
+          probe_diagnostic "web/health/db" "${WEB_BASE_URL%/}/health/db"
+          probe_diagnostic "web/health/redis" "${WEB_BASE_URL%/}/health/redis"
+          probe_diagnostic "agents/health/redis" "${AGENTS_BASE_URL%/}/health/redis"
+          probe_diagnostic "checkout/health/db" "${CHECKOUT_BASE_URL%/}/health/db"

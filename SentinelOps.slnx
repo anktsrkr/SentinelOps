@@ -1,0 +1,20 @@
+<Solution>
+  <Folder Name="/extern/a2a-dotnet/">
+    <Project Path="extern/a2a-dotnet/src/A2A/A2A.csproj" />
+    <Project Path="extern/a2a-dotnet/src/A2A.AspNetCore/A2A.AspNetCore.csproj" />
+    <Project Path="extern/a2a-dotnet/src/A2A.Grpc/A2A.Grpc.csproj" />
+    <Project Path="extern/a2a-dotnet/src/A2A.Grpc.AspNetCore/A2A.Grpc.AspNetCore.csproj" />
+  </Folder>
+  <Folder Name="/src/">
+    <Project Path="src/SentinelOps.ServiceDefaults/SentinelOps.ServiceDefaults.csproj" />
+  </Folder>
+  <Folder Name="/src/hosts/">
+    <Project Path="src/hosts/SentinelOps.Host.Web/SentinelOps.Host.Web.csproj" />
+    <Project Path="src/hosts/SentinelOps.Host.Agents/SentinelOps.Host.Agents.csproj" />
+    <Project Path="src/hosts/SentinelOps.Host.Mcp/SentinelOps.Host.Mcp.csproj" />
+    <Project Path="src/hosts/SentinelOps.Host.Checkout/SentinelOps.Host.Checkout.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/SentinelOps.Smoke.Tests/SentinelOps.Smoke.Tests.csproj" />
+  </Folder>
+</Solution>

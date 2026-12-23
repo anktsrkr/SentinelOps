@@ -18,3 +18,5 @@ node_modules/
 *.key
 TestResults/
 coverage/
+appsettings.Production.json
+appsettings.*.local.json
