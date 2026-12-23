@@ -220,30 +220,36 @@ jobs:
           printf '<!doctype html><title>Deploying</title><body>SentinelOps %s is updating...</body>\n' "$TARGET_HOST" > /tmp/app_offline.htm
 
           # Step 1: upload app_offline.htm so IIS In-Process releases DLL locks cleanly
-          LFTP_PASSWORD="$FTP_PASSWORD" lftp -u "$FTP_USER" --env-password -e "
+          LFTP_PASSWORD="$FTP_PASSWORD" lftp -c "
             set cmd:fail-exit true;
+            set ftp:passive-mode true;
             set ftp:ssl-allow true;
+            set ftp:ssl-force false;
             set ssl:verify-certificate false;
             set net:max-retries 3;
             set net:timeout 25;
+            open --env-password -u '$FTP_USER' 'ftp://${SERVER_HOST}:21';
             cd /wwwroot;
             put /tmp/app_offline.htm -o app_offline.htm;
             bye
-          " "ftp://${SERVER_HOST}:21"
+          "
 
           sleep 3
 
           # Step 2: mirror publish directory (excluding app_offline.htm so it stays up during copy)
-          LFTP_PASSWORD="$FTP_PASSWORD" lftp -u "$FTP_USER" --env-password -e "
+          LFTP_PASSWORD="$FTP_PASSWORD" lftp -c "
             set cmd:fail-exit true;
+            set ftp:passive-mode true;
             set ftp:ssl-allow true;
+            set ftp:ssl-force false;
             set ssl:verify-certificate false;
             set net:max-retries 3;
             set net:timeout 30;
+            open --env-password -u '$FTP_USER' 'ftp://${SERVER_HOST}:21';
             mirror --reverse --delete --verbose=1 --parallel=4 --exclude-glob app_offline.htm --exclude-glob logs/ --exclude-glob .well-known/ artifacts/${TARGET_HOST} /wwwroot;
             rm -f /wwwroot/app_offline.htm;
             bye
-          " "ftp://${SERVER_HOST}:21"
+          "
 
   smoke-check:
     name: Live Smoke Checks
