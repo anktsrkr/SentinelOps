@@ -5,7 +5,9 @@ var builder = WebApplication.CreateBuilder(args);
 builder.AddSentinelOpsDefaults("sentinelops-web");
 
 var app = builder.Build();
-app.MapSentinelOpsHealthEndpoints(includeDb: true, includeRedis: true);
+app.UseDefaultFiles();
+app.UseStaticFiles();
+app.MapSentinelOpsHealthEndpoints(includeDb: true, includeRedis: true, mapRootEndpoint: false);
 
 app.MapPost("/webhooks/alertmanager", async (HttpRequest request, IConfiguration configuration, ILogger<Program> logger, CancellationToken cancellationToken) =>
 {
@@ -66,6 +68,35 @@ app.MapPost("/webhooks/alertmanager", async (HttpRequest request, IConfiguration
         alertCount,
         topLevelKeys
     });
+});
+
+var webRoot = app.Environment.WebRootPath ?? Path.Combine(app.Environment.ContentRootPath, "wwwroot");
+var indexHtmlPath = Path.Combine(webRoot, "index.html");
+
+app.MapFallback(context =>
+{
+    var path = context.Request.Path;
+    if (path.StartsWithSegments("/api", StringComparison.OrdinalIgnoreCase) ||
+        path.StartsWithSegments("/health", StringComparison.OrdinalIgnoreCase) ||
+        path.StartsWithSegments("/webhooks", StringComparison.OrdinalIgnoreCase) ||
+        Path.HasExtension(path.Value))
+    {
+        context.Response.StatusCode = StatusCodes.Status404NotFound;
+        return Task.CompletedTask;
+    }
+
+    if (File.Exists(indexHtmlPath))
+    {
+        context.Response.ContentType = "text/html; charset=utf-8";
+        return context.Response.SendFileAsync(indexHtmlPath);
+    }
+
+    return Results.Ok(new
+    {
+        service = "sentinelops-web",
+        status = "ok",
+        spa = "not-built"
+    }).ExecuteAsync(context);
 });
 
 app.Run();

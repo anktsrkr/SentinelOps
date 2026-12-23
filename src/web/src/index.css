@@ -1,0 +1,197 @@
+@import "tailwindcss";
+@import "@xyflow/react/dist/style.css";
+
+@theme {
+  --color-canvas: #F2EFE9;
+  --color-surface: #FAF8F4;
+  --color-inset: #E7E2D8;
+  --color-line: #D2CBC0;
+  --color-ink: #1C1A17;
+  --color-muted: #5E584E;
+  --color-signal: #D94414;
+  --color-signal-hover: #BD390F;
+  --color-ok: #156E52;
+  --color-ok-bg: #E2F2EC;
+  --color-warn: #9A6300;
+  --color-warn-bg: #FBF0D9;
+  --color-info: #2B5B73;
+  --color-info-bg: #E4EEF2;
+  --color-fail: #B42323;
+  --color-fail-bg: #FAE5E5;
+  --color-grid-dot: #C9C1B4;
+
+  --font-sans: "Schibsted Grotesk", ui-sans-serif, system-ui, -apple-system, sans-serif;
+  --font-display: "Barlow Semi Condensed", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "Azeret Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+:root {
+  color-scheme: light;
+  --bg-canvas: #F2EFE9;
+  --bg-surface: #FAF8F4;
+  --bg-inset: #E7E2D8;
+  --border-subtle: #D2CBC0;
+  --border-strong: #1C1A17;
+  --text-primary: #1C1A17;
+  --text-muted: #5E584E;
+  --accent-signal: #D94414;
+  --status-ok: #156E52;
+  --status-ok-bg: #E2F2EC;
+  --status-warn: #9A6300;
+  --status-warn-bg: #FBF0D9;
+  --status-info: #2B5B73;
+  --status-info-bg: #E4EEF2;
+  --status-fail: #B42323;
+  --status-fail-bg: #FAE5E5;
+  --grid-dot: #C9C1B4;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  background-color: var(--bg-canvas);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+.font-display {
+  font-family: var(--font-display);
+  font-variant-numeric: tabular-nums;
+}
+
+.font-mono {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.micro-label {
+  font-size: 10px;
+  line-height: 1.25;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+}
+
+.status-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 7px;
+  border-radius: 2px;
+  border: 1px solid var(--border-subtle);
+  font-family: var(--font-display);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  line-height: 1.2;
+  white-space: nowrap;
+}
+
+.status-pip {
+  width: 6px;
+  height: 6px;
+  border-radius: 1px;
+  flex-shrink: 0;
+}
+
+/* Functional motion only: RequestPort approval pulse + active DAG edge flow */
+@keyframes request-port-pulse {
+  0%, 100% {
+    border-color: #9A6300;
+    box-shadow: 0 0 0 0 rgba(154, 99, 0, 0.25);
+  }
+  50% {
+    border-color: #D94414;
+    box-shadow: 0 0 0 4px rgba(217, 68, 20, 0.14);
+  }
+}
+
+.animate-request-port {
+  animation: request-port-pulse 1.8s ease-in-out infinite;
+}
+
+@keyframes dag-edge-dash {
+  to {
+    stroke-dashoffset: -20;
+  }
+}
+
+.react-flow__edge.dag-edge-active .react-flow__edge-path {
+  stroke-dasharray: 6 4;
+  animation: dag-edge-dash 0.9s linear infinite;
+}
+
+/* React Flow drafting-table overrides */
+.react-flow {
+  background-color: var(--bg-canvas);
+}
+
+.react-flow__controls {
+  border: 1px solid var(--border-subtle);
+  border-radius: 2px;
+  box-shadow: none;
+  background: var(--bg-surface);
+}
+
+.react-flow__controls-button {
+  background: var(--bg-surface);
+  border-bottom: 1px solid var(--border-subtle);
+  color: var(--text-primary);
+  fill: var(--text-primary);
+  width: 26px;
+  height: 26px;
+}
+
+.react-flow__controls-button:hover {
+  background: var(--bg-inset);
+}
+
+.react-flow__controls-button:last-child {
+  border-bottom: none;
+}
+
+.react-flow__attribution {
+  background: rgba(250, 248, 244, 0.85);
+  border-top: 1px solid var(--border-subtle);
+  border-left: 1px solid var(--border-subtle);
+  color: var(--text-muted);
+  font-size: 9px;
+}
+
+.react-flow__attribution a {
+  color: var(--text-muted);
+}
+
+/* Thin industrial scrollbars */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-track {
+  background: var(--bg-canvas);
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--border-subtle);
+  border: 2px solid var(--bg-canvas);
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #B5ACA0;
+}

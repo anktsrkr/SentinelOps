@@ -32,6 +32,27 @@ jobs:
         with:
           dotnet-version: "10.0.x"
 
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: src/web/package-lock.json
+
+      - name: Build & typecheck operator dashboard (src/web)
+        env:
+          VITE_CLERK_PUBLISHABLE_KEY: ${{ vars.VITE_CLERK_PUBLISHABLE_KEY }}
+          VITE_API_MODE: mock
+          VITE_GRAFANA_URL: ${{ vars.GRAFANA_URL }}
+          VITE_CHECKOUT_URL: ${{ vars.CHECKOUT_BASE_URL }}
+          VITE_AGENTS_URL: ${{ vars.AGENTS_BASE_URL }}
+          VITE_MCP_URL: ${{ vars.MCP_BASE_URL }}
+          VITE_DEMO_REPO_URL: https://github.com/anktsrkr/sentinelops-checkout-demo
+        run: |
+          npm --prefix src/web ci
+          npm --prefix src/web run typecheck
+          npm --prefix src/web run build
+
       - name: Restore
         run: dotnet restore "${{ env.SOLUTION }}" --disable-parallel --configfile nuget.config -p:WarningsNotAsErrors=NU1903
 
@@ -44,6 +65,8 @@ jobs:
       - name: Publish 4 hosts (framework-dependent)
         run: |
           dotnet publish src/hosts/SentinelOps.Host.Web/SentinelOps.Host.Web.csproj -c Release --no-restore --no-self-contained -p:WarningsNotAsErrors=NU1903 -o artifacts/web
+          mkdir -p artifacts/web/wwwroot
+          cp -r src/web/dist/. artifacts/web/wwwroot/
           dotnet publish src/hosts/SentinelOps.Host.Agents/SentinelOps.Host.Agents.csproj -c Release --no-restore --no-self-contained -p:WarningsNotAsErrors=NU1903 -o artifacts/agents
           dotnet publish src/hosts/SentinelOps.Host.Mcp/SentinelOps.Host.Mcp.csproj -c Release --no-restore --no-self-contained -p:WarningsNotAsErrors=NU1903 -o artifacts/mcp
           dotnet publish src/hosts/SentinelOps.Host.Checkout/SentinelOps.Host.Checkout.csproj -c Release --no-restore --no-self-contained -p:WarningsNotAsErrors=NU1903 -o artifacts/checkout

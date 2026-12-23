@@ -76,18 +76,22 @@ public static class ServiceDefaultsExtensions
     public static WebApplication MapSentinelOpsHealthEndpoints(
         this WebApplication app,
         bool includeDb = false,
-        bool includeRedis = false)
+        bool includeRedis = false,
+        bool mapRootEndpoint = true)
     {
         var info = app.Services.GetRequiredService<SentinelOpsServiceInfo>();
 
-        app.MapGet("/", () => Results.Ok(new
+        if (mapRootEndpoint)
         {
-            service = info.ServiceName,
-            status = "ok",
-            runtime = Environment.Version.ToString(),
-            framework = RuntimeInformation.FrameworkDescription,
-            environment = app.Environment.EnvironmentName
-        }));
+            app.MapGet("/", () => Results.Ok(new
+            {
+                service = info.ServiceName,
+                status = "ok",
+                runtime = Environment.Version.ToString(),
+                framework = RuntimeInformation.FrameworkDescription,
+                environment = app.Environment.EnvironmentName
+            }));
+        }
 
         app.MapGet("/health", () => Results.Ok(new
         {
