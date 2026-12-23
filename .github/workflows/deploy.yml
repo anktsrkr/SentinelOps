@@ -246,7 +246,7 @@ jobs:
             set net:max-retries 3;
             set net:timeout 30;
             open --env-password -u '$FTP_USER' 'ftp://${SERVER_HOST}:21';
-            mirror --reverse --delete --verbose=1 --parallel=4 --exclude-glob app_offline.htm --exclude-glob logs/ --exclude-glob .well-known/ artifacts/${TARGET_HOST} /wwwroot;
+            mirror --reverse --delete --no-perms --verbose=1 --parallel=4 --exclude-glob app_offline.htm --exclude-glob logs/ --exclude-glob .well-known/ artifacts/${TARGET_HOST} /wwwroot;
             rm -f /wwwroot/app_offline.htm;
             bye
           "
