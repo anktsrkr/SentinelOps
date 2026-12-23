@@ -1,0 +1,3 @@
+[submodule "extern/a2a-dotnet"]
+	path = extern/a2a-dotnet
+	url = https://github.com/a2aproject/a2a-dotnet.git
