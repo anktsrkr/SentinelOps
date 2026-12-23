@@ -33,7 +33,7 @@ jobs:
           dotnet-version: "10.0.x"
 
       - name: Restore
-        run: dotnet restore "${{ env.SOLUTION }}" -p:WarningsNotAsErrors=NU1903
+        run: dotnet restore "${{ env.SOLUTION }}" --disable-parallel --configfile nuget.config -p:WarningsNotAsErrors=NU1903
 
       - name: Build (Release)
         run: dotnet build "${{ env.SOLUTION }}" -c Release --no-restore -p:WarningsNotAsErrors=NU1903
