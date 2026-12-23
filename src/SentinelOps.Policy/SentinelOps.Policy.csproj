@@ -1,0 +1,11 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <Description>Fail-closed tool risk catalog, canonical SHA-256 payload digest, secret scrubber, and AGENT-HOOKS-0.1 policy interceptors.</Description>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\SentinelOps.Contracts\SentinelOps.Contracts.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Agents.AI.AgentHooks" />
+  </ItemGroup>
+</Project>

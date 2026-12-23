@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <Description>ES256 key ring, AgentCard signing/pinned JWKS verification, inter-service JWT auth, ITaskAuthorization, A2A extensions, and optional gRPC helpers.</Description>
+  </PropertyGroup>
+  <ItemGroup>
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\SentinelOps.Contracts\SentinelOps.Contracts.csproj" />
+    <ProjectReference Include="..\..\extern\a2a-dotnet\src\A2A\A2A.csproj" />
+    <ProjectReference Include="..\..\extern\a2a-dotnet\src\A2A.AspNetCore\A2A.AspNetCore.csproj" />
+    <ProjectReference Include="..\..\extern\a2a-dotnet\src\A2A.Grpc.AspNetCore\A2A.Grpc.AspNetCore.csproj" />
+  </ItemGroup>
+</Project>

@@ -59,8 +59,8 @@ jobs:
       - name: Build (Release)
         run: dotnet build "${{ env.SOLUTION }}" -c Release --no-restore -p:WarningsNotAsErrors=NU1903
 
-      - name: Run smoke tests
-        run: dotnet test tests/SentinelOps.Smoke.Tests/SentinelOps.Smoke.Tests.csproj -c Release --no-build --verbosity normal
+      - name: Run unit and smoke tests
+        run: dotnet test "${{ env.SOLUTION }}" -c Release --no-build --verbosity normal
 
       - name: Publish 4 hosts (framework-dependent)
         run: |

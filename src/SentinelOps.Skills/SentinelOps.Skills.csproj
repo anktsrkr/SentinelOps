@@ -1,0 +1,11 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <Description>Aggregating AgentSkills provider combining local SKILL.md playbooks and optional MCP skill sources with role/tenant cache isolation.</Description>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Agents.AI" />
+    <PackageReference Include="Microsoft.Agents.AI.Mcp" />
+    <PackageReference Include="ModelContextProtocol" />
+    <PackageReference Include="YamlDotNet" />
+  </ItemGroup>
+</Project>

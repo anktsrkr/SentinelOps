@@ -7,6 +7,11 @@
   </Folder>
   <Folder Name="/src/">
     <Project Path="src/SentinelOps.ServiceDefaults/SentinelOps.ServiceDefaults.csproj" />
+    <Project Path="src/SentinelOps.Contracts/SentinelOps.Contracts.csproj" />
+    <Project Path="src/SentinelOps.Storage/SentinelOps.Storage.csproj" />
+    <Project Path="src/SentinelOps.Policy/SentinelOps.Policy.csproj" />
+    <Project Path="src/SentinelOps.A2A.Hosting/SentinelOps.A2A.Hosting.csproj" />
+    <Project Path="src/SentinelOps.Skills/SentinelOps.Skills.csproj" />
   </Folder>
   <Folder Name="/src/hosts/">
     <Project Path="src/hosts/SentinelOps.Host.Web/SentinelOps.Host.Web.csproj" />
@@ -16,5 +21,9 @@
   </Folder>
   <Folder Name="/tests/">
     <Project Path="tests/SentinelOps.Smoke.Tests/SentinelOps.Smoke.Tests.csproj" />
+    <Project Path="tests/SentinelOps.Policy.Tests/SentinelOps.Policy.Tests.csproj" />
+    <Project Path="tests/SentinelOps.A2A.Tests/SentinelOps.A2A.Tests.csproj" />
+    <Project Path="tests/SentinelOps.Storage.Tests/SentinelOps.Storage.Tests.csproj" />
+    <Project Path="tests/SentinelOps.Skills.Tests/SentinelOps.Skills.Tests.csproj" />
   </Folder>
 </Solution>

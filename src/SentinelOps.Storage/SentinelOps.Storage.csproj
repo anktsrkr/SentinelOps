@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <Description>Idempotent Postgres migrations, ADO.NET repositories, A2A task/push stores, and Upstash Redis REST client for SentinelOps.</Description>
+  </PropertyGroup>
+  <ItemGroup>
+    <EmbeddedResource Include="Migrations\*.sql" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\SentinelOps.Contracts\SentinelOps.Contracts.csproj" />
+    <ProjectReference Include="..\SentinelOps.ServiceDefaults\SentinelOps.ServiceDefaults.csproj" />
+    <ProjectReference Include="..\..\extern\a2a-dotnet\src\A2A\A2A.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="Npgsql" />
+  </ItemGroup>
+</Project>
