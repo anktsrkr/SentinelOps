@@ -1,9 +1,12 @@
-using SentinelOps.ServiceDefaults;
+using SentinelOps.Host.Checkout;
 
 var builder = WebApplication.CreateBuilder(args);
-builder.AddSentinelOpsDefaults("sentinelops-checkout");
+builder.AddCheckoutHostServices();
 
 var app = builder.Build();
-app.MapSentinelOpsHealthEndpoints(includeDb: true, includeRedis: false);
+app.MapCheckoutEndpoints();
 
+await app.InitializeCheckoutStorageOnStartupAsync();
 app.Run();
+
+public partial class Program;

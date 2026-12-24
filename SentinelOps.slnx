@@ -25,5 +25,6 @@
     <Project Path="tests/SentinelOps.A2A.Tests/SentinelOps.A2A.Tests.csproj" />
     <Project Path="tests/SentinelOps.Storage.Tests/SentinelOps.Storage.Tests.csproj" />
     <Project Path="tests/SentinelOps.Skills.Tests/SentinelOps.Skills.Tests.csproj" />
+    <Project Path="tests/SentinelOps.Checkout.Tests/SentinelOps.Checkout.Tests.csproj" />
   </Folder>
 </Solution>

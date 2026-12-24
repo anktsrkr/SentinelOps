@@ -16,7 +16,11 @@ namespace SentinelOps.ServiceDefaults;
 
 public static class ServiceDefaultsExtensions
 {
-    public static WebApplicationBuilder AddSentinelOpsDefaults(this WebApplicationBuilder builder, string serviceName)
+    public static WebApplicationBuilder AddSentinelOpsDefaults(
+        this WebApplicationBuilder builder,
+        string serviceName,
+        IReadOnlyCollection<string>? additionalActivitySources = null,
+        IReadOnlyCollection<string>? additionalMeters = null)
     {
         ArgumentNullException.ThrowIfNull(builder);
         ArgumentException.ThrowIfNullOrWhiteSpace(serviceName);
@@ -39,6 +43,17 @@ public static class ServiceDefaultsExtensions
                 .AddAspNetCoreInstrumentation()
                 .AddHttpClientInstrumentation();
 
+            if (additionalActivitySources is not null)
+            {
+                foreach (var source in additionalActivitySources)
+                {
+                    if (!string.IsNullOrWhiteSpace(source))
+                    {
+                        tracing.AddSource(source);
+                    }
+                }
+            }
+
             if (otlpConfig is not null)
             {
                 tracing.AddOtlpExporter(options => ConfigureOtlpExporter(options, otlpConfig, "/v1/traces"));
@@ -51,6 +66,17 @@ public static class ServiceDefaultsExtensions
                 .AddAspNetCoreInstrumentation()
                 .AddHttpClientInstrumentation()
                 .AddRuntimeInstrumentation();
+
+            if (additionalMeters is not null)
+            {
+                foreach (var meter in additionalMeters)
+                {
+                    if (!string.IsNullOrWhiteSpace(meter))
+                    {
+                        metrics.AddMeter(meter);
+                    }
+                }
+            }
 
             if (otlpConfig is not null)
             {

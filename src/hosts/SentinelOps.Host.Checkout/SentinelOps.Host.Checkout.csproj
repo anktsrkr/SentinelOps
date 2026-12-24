@@ -1,10 +1,12 @@
 <Project Sdk="Microsoft.NET.Sdk.Web">
   <PropertyGroup>
     <AspNetCoreHostingModel>InProcess</AspNetCoreHostingModel>
-    <Description>SentinelOps isolated demo target CheckoutApi host (Phase 1 smoke endpoints).</Description>
+    <Description>SentinelOps isolated demo target CheckoutApi host (Phase 3 fault-injectable service + ops endpoints).</Description>
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="..\..\SentinelOps.ServiceDefaults\SentinelOps.ServiceDefaults.csproj" />
+    <ProjectReference Include="..\..\SentinelOps.Storage\SentinelOps.Storage.csproj" />
+    <ProjectReference Include="..\..\SentinelOps.A2A.Hosting\SentinelOps.A2A.Hosting.csproj" />
   </ItemGroup>
   <ItemGroup>
     <PackageReference Include="Npgsql" />
