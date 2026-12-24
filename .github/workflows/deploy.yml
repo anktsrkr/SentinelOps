@@ -125,6 +125,12 @@ jobs:
           GRAFANA_WEBHOOK_SECRET: ${{ secrets.GRAFANA_WEBHOOK_SECRET }}
           CHECKOUT_OPS_KEY: ${{ secrets.CHECKOUT_OPS_KEY }}
           SENTINELOPS_JWKS_JSON: ${{ secrets.SENTINELOPS_JWKS_JSON }}
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+          SLACK_CHANNEL_ID: ${{ vars.SLACK_CHANNEL_ID }}
+          DEMO_GITHUB_TOKEN: ${{ secrets.DEMO_GITHUB_TOKEN }}
+          DEMO_GITHUB_REPO: anktsrkr/sentinelops-checkout-demo
+          SENTINELOPS_JWT_PRIVATE_KEY_PEM: ${{ secrets.SENTINELOPS_JWT_PRIVATE_KEY_PEM }}
+          SENTINELOPS_JWT_KEY_ID: ${{ secrets.SENTINELOPS_JWT_KEY_ID }}
           OTEL_EXPORTER_OTLP_PROTOCOL: ${{ vars.OTEL_EXPORTER_OTLP_PROTOCOL }}
           WEB_BASE_URL: ${{ vars.WEB_BASE_URL }}
           AGENTS_BASE_URL: ${{ vars.AGENTS_BASE_URL }}
@@ -192,14 +198,28 @@ jobs:
                 --arg otlp_proto "$OTEL_EXPORTER_OTLP_PROTOCOL" \
                 --arg grafana_url "$GRAFANA_URL" \
                 --arg checkout_url "$CHECKOUT_BASE_URL" \
+                --arg demo_repo "$DEMO_GITHUB_REPO" \
+                --arg slack_tok "$SLACK_BOT_TOKEN" \
+                --arg slack_chan "$SLACK_CHANNEL_ID" \
+                --arg demo_gh_tok "$DEMO_GITHUB_TOKEN" \
+                --arg jwks_json "$SENTINELOPS_JWKS_JSON" \
+                --arg jwt_priv_pem "$SENTINELOPS_JWT_PRIVATE_KEY_PEM" \
+                --arg jwt_kid "$SENTINELOPS_JWT_KEY_ID" \
                 '{
                   GRAFANA_API_TOKEN: $grafana_tok,
                   GRAFANA_OTLP_ENDPOINT: $otlp_ep,
                   GRAFANA_OTLP_AUTH_HEADER: $otlp_auth,
                   OTEL_EXPORTER_OTLP_PROTOCOL: $otlp_proto,
                   GRAFANA_URL: $grafana_url,
-                  CHECKOUT_BASE_URL: $checkout_url
-                }' > "$OUT"
+                  CHECKOUT_BASE_URL: $checkout_url,
+                  DEMO_GITHUB_REPO: $demo_repo
+                }
+                + (if $slack_tok != "" then {SLACK_BOT_TOKEN: $slack_tok} else {} end)
+                + (if $slack_chan != "" then {SLACK_CHANNEL_ID: $slack_chan} else {} end)
+                + (if $demo_gh_tok != "" then {DEMO_GITHUB_TOKEN: $demo_gh_tok} else {} end)
+                + (if $jwks_json != "" then {SENTINELOPS_JWKS_JSON: $jwks_json} else {} end)
+                + (if $jwt_priv_pem != "" then {SENTINELOPS_JWT_PRIVATE_KEY_PEM: $jwt_priv_pem} else {} end)
+                + (if $jwt_kid != "" then {SENTINELOPS_JWT_KEY_ID: $jwt_kid} else {} end)' > "$OUT"
               ;;
             checkout)
               jq -n \
@@ -326,6 +346,8 @@ jobs:
           probe_required "web/health" "${WEB_BASE_URL%/}/health"
           probe_required "agents/health" "${AGENTS_BASE_URL%/}/health"
           probe_required "mcp/health" "${MCP_BASE_URL%/}/health"
+          echo "=== mcp/observability unauthenticated (diagnostic): ${MCP_BASE_URL%/}/mcp/observability ==="
+          curl -sS -m 20 -o /dev/null -w "HTTP_STATUS:%{http_code}\n" -X POST -H "Content-Type: application/json" -d '{}' "${MCP_BASE_URL%/}/mcp/observability" || true
           probe_required "checkout/health" "${CHECKOUT_BASE_URL%/}/health"
 
           probe_diagnostic "web/health/db" "${WEB_BASE_URL%/}/health/db"

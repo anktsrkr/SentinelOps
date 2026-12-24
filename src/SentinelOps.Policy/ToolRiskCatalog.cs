@@ -55,7 +55,15 @@ public sealed class ToolRiskCatalog
         new("mcp-runtime-ops", "rollback_release", RiskTier.Tier2ProdMutation, 2, "Roll back service release to prior known-good tag"),
         new("mcp-runtime-ops", "deploy_release", RiskTier.Tier2ProdMutation, 2, "Deploy specified release tag"),
         new("mcp-runtime-ops", "set_feature_flag", RiskTier.Tier2ProdMutation, 3, "Toggle production feature flag"),
-        new("mcp-runtime-ops", "restart_service_pool", RiskTier.Tier2ProdMutation, 2, "Recycle connection/worker pool")
+        new("mcp-runtime-ops", "restart_service_pool", RiskTier.Tier2ProdMutation, 2, "Recycle connection/worker pool"),
+
+        // Skills Registry MCP (Tier 0 read-only)
+        new("mcp-skills-registry", "list_skills", RiskTier.Tier0ReadOnly, 20, "List available operational SKILL.md playbooks"),
+        new("mcp-skills-registry", "get_skill_playbook", RiskTier.Tier0ReadOnly, 20, "Read a specific SKILL.md playbook"),
+
+        // Comms MCP (Tier 1 reversible notifications)
+        new("mcp-comms", "post_incident_update", RiskTier.Tier1Reversible, 10, "Post an incident status update to Slack"),
+        new("mcp-comms", "post_approval_card", RiskTier.Tier1Reversible, 5, "Post a Tier 2 Block Kit approval card to Slack")
     ]);
 
     public IReadOnlyCollection<ToolPolicyEntry> Entries => _byQualified.Values;

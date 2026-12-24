@@ -1,9 +1,9 @@
-using SentinelOps.ServiceDefaults;
+using SentinelOps.Host.Mcp;
 
 var builder = WebApplication.CreateBuilder(args);
-builder.AddSentinelOpsDefaults("sentinelops-mcp");
+builder.AddMcpHostServices();
 
 var app = builder.Build();
-app.MapSentinelOpsHealthEndpoints(includeDb: false, includeRedis: false);
+app.MapMcpHostEndpoints();
 
 app.Run();
