@@ -146,7 +146,13 @@ if ([string]::IsNullOrWhiteSpace($effectiveOpsKey)) {
 }
 else {
     $injectUri = "$trimmedBaseUrl/ops/faults/inject"
-    $injectBody = (@{ scenario = $Scenario } | ConvertTo-Json -Compress)
+    $injectPayload = if ($Scenario -eq "clear") {
+        @{ faultMode = "none"; enabled = $false }
+    }
+    else {
+        @{ faultMode = $Scenario; enabled = $true }
+    }
+    $injectBody = ($injectPayload | ConvertTo-Json -Compress)
     $injectHeaders = @{
         Authorization = "Bearer $effectiveOpsKey"
     }

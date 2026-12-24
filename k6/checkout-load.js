@@ -52,9 +52,13 @@ function callFaultToggle(mode) {
     return;
   }
 
+  const body = mode === 'clear' || mode === 'none'
+    ? { faultMode: 'none', enabled: false }
+    : { faultMode: mode, enabled: true };
+
   const res = http.post(
     `${BASE_URL}/ops/faults/inject`,
-    JSON.stringify({ scenario: mode }),
+    JSON.stringify(body),
     {
       headers: {
         'Content-Type': 'application/json',

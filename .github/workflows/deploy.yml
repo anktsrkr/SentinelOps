@@ -123,6 +123,8 @@ jobs:
           GRAFANA_OTLP_AUTH_HEADER: ${{ secrets.GRAFANA_OTLP_AUTH_HEADER }}
           GRAFANA_API_TOKEN: ${{ secrets.GRAFANA_API_TOKEN }}
           GRAFANA_WEBHOOK_SECRET: ${{ secrets.GRAFANA_WEBHOOK_SECRET }}
+          CHECKOUT_OPS_KEY: ${{ secrets.CHECKOUT_OPS_KEY }}
+          SENTINELOPS_JWKS_JSON: ${{ secrets.SENTINELOPS_JWKS_JSON }}
           OTEL_EXPORTER_OTLP_PROTOCOL: ${{ vars.OTEL_EXPORTER_OTLP_PROTOCOL }}
           WEB_BASE_URL: ${{ vars.WEB_BASE_URL }}
           AGENTS_BASE_URL: ${{ vars.AGENTS_BASE_URL }}
@@ -205,12 +207,16 @@ jobs:
                 --arg otlp_ep "$GRAFANA_OTLP_ENDPOINT" \
                 --arg otlp_auth "$GRAFANA_OTLP_AUTH_HEADER" \
                 --arg otlp_proto "$OTEL_EXPORTER_OTLP_PROTOCOL" \
+                --arg ops_key "$CHECKOUT_OPS_KEY" \
+                --arg jwks_json "$SENTINELOPS_JWKS_JSON" \
                 '{
                   NEON_DATABASE_URL: $neon,
                   GRAFANA_OTLP_ENDPOINT: $otlp_ep,
                   GRAFANA_OTLP_AUTH_HEADER: $otlp_auth,
                   OTEL_EXPORTER_OTLP_PROTOCOL: $otlp_proto
-                }' > "$OUT"
+                }
+                + (if $ops_key != "" then {CHECKOUT_OPS_KEY: $ops_key} else {} end)
+                + (if $jwks_json != "" then {SENTINELOPS_JWKS_JSON: $jwks_json} else {} end)' > "$OUT"
               ;;
             *)
               echo "Unknown host: ${TARGET_HOST}" >&2
