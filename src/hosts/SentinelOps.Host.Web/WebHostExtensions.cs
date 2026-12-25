@@ -1,5 +1,9 @@
+using System.Security.Claims;
 using System.Text.Json;
 using System.Web;
+using Microsoft.AspNetCore.Authentication.JwtBearer;
+using Microsoft.AspNetCore.Authorization;
+using Microsoft.IdentityModel.Tokens;
 using SentinelOps.Contracts;
 using SentinelOps.Policy;
 using SentinelOps.ServiceDefaults;
@@ -20,6 +24,7 @@ public sealed record DecideApprovalRequest(
 public static class WebHostExtensions
 {
     public const string ServiceName = "sentinelops-web";
+    public const string OperatorPolicyName = "SentinelOpsOperator";
 
     public static WebApplicationBuilder AddWebHostServices(
         this WebApplicationBuilder builder,
@@ -32,11 +37,65 @@ public static class WebHostExtensions
         var options = new WebHostOptions(builder.Configuration);
         builder.Services.AddSingleton(options);
 
+        // Official ASP.NET Core JwtBearer authentication & authorization for Clerk session JWTs
+        builder.Services
+            .AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
+            .AddJwtBearer(jwt =>
+            {
+                jwt.MapInboundClaims = false;
+                jwt.RequireHttpsMetadata = !builder.Environment.IsDevelopment();
+
+                if (!string.IsNullOrWhiteSpace(options.ClerkJwksJson))
+                {
+                    var jwks = new JsonWebKeySet(options.ClerkJwksJson);
+                    jwt.TokenValidationParameters = new TokenValidationParameters
+                    {
+                        ValidateIssuer = !string.IsNullOrWhiteSpace(options.ClerkIssuer),
+                        ValidIssuer = options.ClerkIssuer,
+                        ValidateAudience = false,
+                        ValidateLifetime = true,
+                        ClockSkew = TimeSpan.FromSeconds(30),
+                        ValidateIssuerSigningKey = true,
+                        IssuerSigningKeys = jwks.GetSigningKeys(),
+                        ValidAlgorithms = [SecurityAlgorithms.RsaSha256],
+                        NameClaimType = "sub"
+                    };
+                }
+                else if (!string.IsNullOrWhiteSpace(options.ClerkIssuer))
+                {
+                    jwt.Authority = options.ClerkIssuer;
+                    jwt.TokenValidationParameters = new TokenValidationParameters
+                    {
+                        ValidateIssuer = true,
+                        ValidIssuer = options.ClerkIssuer,
+                        ValidateAudience = false,
+                        ValidateLifetime = true,
+                        ClockSkew = TimeSpan.FromSeconds(30),
+                        ValidAlgorithms = [SecurityAlgorithms.RsaSha256],
+                        NameClaimType = "sub"
+                    };
+                }
+            });
+
+        builder.Services.AddAuthorization(auth =>
+        {
+            auth.AddPolicy(OperatorPolicyName, policy =>
+            {
+                policy.RequireAuthenticatedUser();
+                if (options.ClerkOperatorUserIds.Count > 0)
+                {
+                    policy.RequireAssertion(ctx =>
+                    {
+                        var sub = ResolveUserId(ctx.User);
+                        return sub is not null && options.ClerkOperatorUserIds.Contains(sub);
+                    });
+                }
+            });
+        });
+
         RegisterHttpClient(builder.Services, AgentsDispatcherClient.HttpClientName, options.HttpTimeout, primaryHandlerFactory);
-        RegisterHttpClient(builder.Services, ClerkAuthVerifier.HttpClientName, TimeSpan.FromSeconds(10), primaryHandlerFactory);
         RegisterHttpClient(builder.Services, "upstash-redis", TimeSpan.FromSeconds(10), primaryHandlerFactory);
 
-        builder.Services.AddSingleton<ClerkAuthVerifier>();
         builder.Services.AddSingleton<AgentsDispatcherClient>();
 
         if (options.IsRedisConfigured)
@@ -80,6 +139,37 @@ public static class WebHostExtensions
 
         app.UseDefaultFiles();
         app.UseStaticFiles();
+
+        // Fail closed with 503 on Clerk-protected operator mutations when Clerk is unconfigured
+        app.Use(async (context, next) =>
+        {
+            var path = context.Request.Path;
+            var isProtectedMutation =
+                HttpMethods.IsPost(context.Request.Method) &&
+                (path.StartsWithSegments("/api/demo/trigger", StringComparison.OrdinalIgnoreCase) ||
+                 (path.StartsWithSegments("/api/approvals", StringComparison.OrdinalIgnoreCase) &&
+                  path.Value?.EndsWith("/decide", StringComparison.OrdinalIgnoreCase) == true));
+
+            if (isProtectedMutation)
+            {
+                var options = context.RequestServices.GetRequiredService<WebHostOptions>();
+                if (!options.IsClerkConfigured)
+                {
+                    context.Response.StatusCode = StatusCodes.Status503ServiceUnavailable;
+                    await context.Response.WriteAsJsonAsync(new
+                    {
+                        error = "Clerk authentication is not configured."
+                    }).ConfigureAwait(false);
+                    return;
+                }
+            }
+
+            await next(context).ConfigureAwait(false);
+        });
+
+        app.UseAuthentication();
+        app.UseAuthorization();
+
         app.MapSentinelOpsHealthEndpoints(includeDb: true, includeRedis: true, mapRootEndpoint: false);
 
         // Read APIs for operator dashboard
@@ -107,22 +197,16 @@ public static class WebHostExtensions
         app.MapGet("/api/incidents/{id}/stream", (string id, HttpContext ctx, WebStateService state) =>
             StreamSseEventsAsync(ctx, state, incidentFilter: id));
 
-        // Clerk-protected operator mutations
+        // Clerk-protected operator mutations via official JwtBearer + Authorization policy
         app.MapPost("/api/demo/trigger", async (
-            HttpRequest httpRequest,
+            ClaimsPrincipal user,
             DemoTriggerRequest request,
-            ClerkAuthVerifier clerk,
             WebStateService state,
             AgentsDispatcherClient dispatcher,
             CancellationToken ct) =>
         {
-            var auth = await clerk.AuthorizeOperatorAsync(httpRequest, ct).ConfigureAwait(false);
-            if (!auth.Succeeded)
-            {
-                return Results.Json(new { error = auth.Error }, statusCode: auth.StatusCode);
-            }
-
-            var incident = CreateScenarioIncident(request.ScenarioId, auth.ActorLabel ?? request.Actor ?? "operator");
+            var actor = ResolveActorLabel(user) ?? request.Actor ?? "operator";
+            var incident = CreateScenarioIncident(request.ScenarioId, actor);
             await state.SaveIncidentAsync(incident, ct).ConfigureAwait(false);
             await EmitAlertReceivedAsync(state, incident, ct).ConfigureAwait(false);
 
@@ -138,30 +222,24 @@ public static class WebHostExtensions
             }
 
             return Results.Json(incident, SentinelOpsJson.DefaultOptions);
-        });
+        }).RequireAuthorization(OperatorPolicyName);
 
         app.MapPost("/api/approvals/{approvalId}/decide", async (
             string approvalId,
-            HttpRequest httpRequest,
+            ClaimsPrincipal user,
             DecideApprovalRequest request,
-            ClerkAuthVerifier clerk,
             WebStateService state,
             AgentsDispatcherClient dispatcher,
             ILogger<Program> logger,
             CancellationToken ct) =>
         {
-            var auth = await clerk.AuthorizeOperatorAsync(httpRequest, ct).ConfigureAwait(false);
-            if (!auth.Succeeded)
-            {
-                return Results.Json(new { accepted = false, error = auth.Error }, statusCode: auth.StatusCode);
-            }
-
+            var actor = ResolveActorLabel(user) ?? request.Actor ?? ResolveUserId(user) ?? "operator";
             var decision = new ApprovalDecision(
                 ApprovalId: approvalId,
                 IncidentId: request.IncidentId,
                 Approved: request.Approved,
                 PayloadSha256: request.PayloadSha256,
-                Actor: auth.ActorLabel ?? request.Actor ?? auth.UserId ?? "operator",
+                Actor: actor,
                 Channel: ContractValues.DecisionChannel.Dashboard,
                 DecidedAt: DateTimeOffset.UtcNow,
                 Rationale: request.Rationale);
@@ -188,7 +266,7 @@ public static class WebHostExtensions
             }
 
             return Results.Json(new { accepted = true, decision }, SentinelOpsJson.DefaultOptions);
-        });
+        }).RequireAuthorization(OperatorPolicyName);
 
         // Alertmanager webhook (constant-time X-SentinelOps-Webhook-Secret)
         app.MapPost("/webhooks/alertmanager", async (
@@ -426,6 +504,12 @@ public static class WebHostExtensions
         return app;
     }
 
+    private static string? ResolveUserId(ClaimsPrincipal user) =>
+        user.FindFirst("sub")?.Value ?? user.FindFirst(ClaimTypes.NameIdentifier)?.Value;
+
+    private static string? ResolveActorLabel(ClaimsPrincipal user) =>
+        user.FindFirst("email")?.Value ?? ResolveUserId(user);
+
     private static async Task StreamSseEventsAsync(HttpContext ctx, WebStateService state, string? incidentFilter)
     {
         ctx.Response.Headers.ContentType = "text/event-stream; charset=utf-8";
@@ -437,7 +521,6 @@ public static class WebHostExtensions
 
         try
         {
-            // Initial replay of recent Redis events across hosts
             if (state.RedisEventLog is not null)
             {
                 try
@@ -446,19 +529,12 @@ public static class WebHostExtensions
                     foreach (var evt in recent)
                     {
                         if (incidentFilter is not null && !string.Equals(evt.IncidentId, incidentFilter, StringComparison.Ordinal))
-                        {
                             continue;
-                        }
                         if (seenIds.Add(evt.EventId))
-                        {
                             await WriteSseFrameAsync(ctx.Response, evt, ct).ConfigureAwait(false);
-                        }
                     }
                 }
-                catch
-                {
-                    // Non-fatal if Redis temporarily unavailable.
-                }
+                catch { }
             }
 
             await ctx.Response.WriteAsync(": connected\n\n", ct).ConfigureAwait(false);
@@ -474,11 +550,7 @@ public static class WebHostExtensions
                 var finished = await Task.WhenAny(nextLocalTask, nextTickTask).ConfigureAwait(false);
                 if (finished == nextLocalTask)
                 {
-                    if (!await nextLocalTask.ConfigureAwait(false))
-                    {
-                        break;
-                    }
-
+                    if (!await nextLocalTask.ConfigureAwait(false)) break;
                     var evt = enumerator.Current;
                     if ((incidentFilter is null || string.Equals(evt.IncidentId, incidentFilter, StringComparison.Ordinal)) &&
                         seenIds.Add(evt.EventId))
@@ -489,11 +561,7 @@ public static class WebHostExtensions
                 }
                 else
                 {
-                    if (!await nextTickTask.ConfigureAwait(false))
-                    {
-                        break;
-                    }
-
+                    if (!await nextTickTask.ConfigureAwait(false)) break;
                     if (state.RedisEventLog is not null)
                     {
                         try
@@ -508,10 +576,7 @@ public static class WebHostExtensions
                                 }
                             }
                         }
-                        catch
-                        {
-                            // Keep stream alive across transient poll errors.
-                        }
+                        catch { }
                     }
 
                     await ctx.Response.WriteAsync(": ping\n\n", ct).ConfigureAwait(false);
@@ -520,10 +585,7 @@ public static class WebHostExtensions
                 }
             }
         }
-        catch (OperationCanceledException)
-        {
-            // Client disconnected normally.
-        }
+        catch (OperationCanceledException) { }
     }
 
     private static async Task WriteSseFrameAsync(HttpResponse response, SseEvent evt, CancellationToken ct)
@@ -541,13 +603,9 @@ public static class WebHostExtensions
             ["service"] = JsonSerializer.SerializeToElement(incident.ServiceName)
         };
         var evt = new SseEvent(
-            EventId: $"evt-{Guid.NewGuid():N}"[..16],
-            IncidentId: incident.Id,
-            Type: ContractValues.SseEventType.AlertReceived,
-            Stage: IncidentStatus.AlertReceived,
-            Payload: payload,
-            Timestamp: DateTimeOffset.UtcNow,
-            TraceCorrelationId: incident.Alert.TraceCorrelationId);
+            $"evt-{Guid.NewGuid():N}"[..16], incident.Id,
+            ContractValues.SseEventType.AlertReceived, IncidentStatus.AlertReceived,
+            payload, DateTimeOffset.UtcNow, TraceCorrelationId: incident.Alert.TraceCorrelationId);
         await state.PublishEventAsync(evt, ct).ConfigureAwait(false);
     }
 
@@ -578,37 +636,14 @@ public static class WebHostExtensions
         };
 
         var alert = new AlertEnvelope(
-            AlertFingerprint: $"{normalized}-{id}",
-            ServiceName: "sentinelops-checkout",
-            Severity: severity,
-            Summary: summary,
-            FiredAt: now,
-            TraceCorrelationId: traceId,
-            Labels: new Dictionary<string, string>
-            {
-                ["scenario"] = normalized,
-                ["triggered_by"] = actor,
-                ["service"] = "sentinelops-checkout"
-            });
+            $"{normalized}-{id}", "sentinelops-checkout", severity, summary, now, traceId,
+            new Dictionary<string, string> { ["scenario"] = normalized, ["triggered_by"] = actor, ["service"] = "sentinelops-checkout" });
 
         return new IncidentRecord(
-            Id: id,
-            Title: title,
-            Status: IncidentStatus.AlertReceived,
-            Category: category,
-            Severity: severity,
-            ServiceName: "sentinelops-checkout",
-            StartedAt: now,
-            TokensUsed: 0,
-            TokenBudget: 12000,
-            Alert: alert,
-            DagNodes:
-            [
-                new("alert", ContractValues.DagNodeKind.Alert, "sentinelops-checkout", "Alertmanager", "completed", "WEBHOOK")
-            ],
-            DagEdges: [],
-            Timeline: [],
-            ScenarioId: normalized);
+            id, title, IncidentStatus.AlertReceived, category, severity, "sentinelops-checkout",
+            now, 0, 12000, alert,
+            [new("alert", ContractValues.DagNodeKind.Alert, "sentinelops-checkout", "Alertmanager", "completed", "WEBHOOK")],
+            [], [], ScenarioId: normalized);
     }
 
     private static IncidentRecord CreateIncidentFromAlertElement(JsonElement alertEl)
@@ -616,10 +651,7 @@ public static class WebHostExtensions
         var labels = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         if (alertEl.TryGetProperty("labels", out var lObj) && lObj.ValueKind == JsonValueKind.Object)
         {
-            foreach (var p in lObj.EnumerateObject())
-            {
-                labels[p.Name] = p.Value.ToString();
-            }
+            foreach (var p in lObj.EnumerateObject()) labels[p.Name] = p.Value.ToString();
         }
 
         var summary = alertEl.TryGetProperty("annotations", out var aObj) && aObj.TryGetProperty("summary", out var sProp)
@@ -635,32 +667,12 @@ public static class WebHostExtensions
         var id = $"INC-{DateTimeOffset.UtcNow:MMdd}-{Guid.NewGuid():N}"[..14].ToUpperInvariant();
         var now = DateTimeOffset.UtcNow;
 
-        var alert = new AlertEnvelope(
-            AlertFingerprint: fingerprint,
-            ServiceName: service,
-            Severity: severity,
-            Summary: summary,
-            FiredAt: now,
-            TraceCorrelationId: Guid.NewGuid().ToString("N"),
-            Labels: labels);
-
+        var alert = new AlertEnvelope(fingerprint, service, severity, summary, now, Guid.NewGuid().ToString("N"), labels);
         return new IncidentRecord(
-            Id: id,
-            Title: labels.GetValueOrDefault("alertname", summary),
-            Status: IncidentStatus.AlertReceived,
-            Category: IncidentCategory.Unknown,
-            Severity: severity,
-            ServiceName: service,
-            StartedAt: now,
-            TokensUsed: 0,
-            TokenBudget: 12000,
-            Alert: alert,
-            DagNodes:
-            [
-                new("alert", ContractValues.DagNodeKind.Alert, service, "Alertmanager", "completed", "WEBHOOK")
-            ],
-            DagEdges: [],
-            Timeline: []);
+            id, labels.GetValueOrDefault("alertname", summary), IncidentStatus.AlertReceived, IncidentCategory.Unknown,
+            severity, service, now, 0, 12000, alert,
+            [new("alert", ContractValues.DagNodeKind.Alert, service, "Alertmanager", "completed", "WEBHOOK")],
+            [], []);
     }
 
     private static void RegisterHttpClient(

@@ -2,8 +2,9 @@ using System.Net.Http.Headers;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using AgentHooks;
+using Microsoft.Agents.AI.Mcp;
+using Microsoft.Extensions.AI;
 using ModelContextProtocol.Client;
-using ModelContextProtocol.Protocol;
 using SentinelOps.Contracts;
 using SentinelOps.Policy;
 
@@ -18,9 +19,10 @@ public sealed record McpToolOutcome(
     string? Error = null);
 
 /// <summary>
-/// Connects to the 5 remote SentinelOps Streamable HTTP MCP servers via
-/// <see cref="McpClient.CreateAsync"/> + <see cref="HttpClientTransport"/> with minted ES256 JWTs,
-/// enforcing <see cref="SentinelOpsPolicyInterceptor"/> on every tool call.
+/// Connects to the 5 remote SentinelOps Streamable HTTP MCP servers via official
+/// <see cref="McpClient.CreateAsync"/> + <see cref="HttpClientTransport"/> +
+/// <see cref="McpClientTaskExtensions.ListAgentToolsWithTasksAsync"/> (<see cref="AIFunction"/>)
+/// with minted ES256 JWTs, enforcing <see cref="SentinelOpsPolicyInterceptor"/> on every call.
 /// </summary>
 public sealed class McpToolGateway
 {
@@ -88,7 +90,7 @@ public sealed class McpToolGateway
                 Error: preVerdict.Reason);
         }
 
-        return await InvokeMcpAsync(incidentId, agentId, mcpServer, toolName, arguments, argsJson, callId, interceptor, cancellationToken)
+        return await InvokeViaMcpAIFunctionAsync(incidentId, agentId, mcpServer, toolName, arguments, argsJson, callId, interceptor, cancellationToken)
             .ConfigureAwait(false);
     }
 
@@ -125,11 +127,11 @@ public sealed class McpToolGateway
 
         var argsDict = DeserializeArgs(argumentsJson);
         var callId = $"apr-{Guid.NewGuid():N}"[..16];
-        return await InvokeMcpAsync("approved", "a2a-remediation", mcpServer, toolName, argsDict, argumentsJson, callId, interceptor, cancellationToken)
+        return await InvokeViaMcpAIFunctionAsync("approved", "a2a-remediation", mcpServer, toolName, argsDict, argumentsJson, callId, interceptor, cancellationToken)
             .ConfigureAwait(false);
     }
 
-    private async Task<McpToolOutcome> InvokeMcpAsync(
+    private async Task<McpToolOutcome> InvokeViaMcpAIFunctionAsync(
         string incidentId,
         string agentId,
         string mcpServer,
@@ -168,12 +170,47 @@ public sealed class McpToolGateway
             await using var mcpClient = await McpClient.CreateAsync(transport, cancellationToken: cancellationToken)
                 .ConfigureAwait(false);
 
-            var result = await mcpClient.CallToolAsync(toolName, arguments, cancellationToken: cancellationToken)
-                .ConfigureAwait(false);
+            // Use official Microsoft.Agents.AI.Mcp AIFunction wrapper when tools/list is served,
+            // falling back directly to McpClient.CallToolAsync only if server doesn't advertise tools/list.
+            IReadOnlyList<AIFunction> agentTools = [];
+            try
+            {
+                agentTools = await mcpClient.ListAgentToolsWithTasksAsync(cancellationToken: cancellationToken)
+                    .ConfigureAwait(false);
+            }
+            catch
+            {
+                // Proceed to direct CallToolAsync on minimal stubs without tools/list.
+            }
+
+            string rawText;
+            var isError = false;
+            var fn = agentTools.FirstOrDefault(t => string.Equals(t.Name, toolName, StringComparison.OrdinalIgnoreCase));
+            if (fn is not null)
+            {
+                var fnArgs = new Dictionary<string, object?>(arguments, StringComparer.Ordinal);
+                var fnResult = await fn.InvokeAsync(new AIFunctionArguments(fnArgs), cancellationToken)
+                    .ConfigureAwait(false);
+                rawText = fnResult switch
+                {
+                    null => "{}",
+                    string s => s,
+                    JsonElement je => je.GetRawText(),
+                    _ => JsonSerializer.Serialize(fnResult, SentinelOpsJson.DefaultOptions)
+                };
+            }
+            else
+            {
+                var result = await mcpClient.CallToolAsync(toolName, arguments, cancellationToken: cancellationToken)
+                    .ConfigureAwait(false);
+                isError = result.IsError == true;
+                rawText = result.Content?
+                    .OfType<ModelContextProtocol.Protocol.TextContentBlock>()
+                    .Select(b => b.Text)
+                    .FirstOrDefault() ?? "{}";
+            }
 
             sw.Stop();
-            var rawText = ExtractText(result);
-            var isError = result.IsError == true;
             var ctxBuilder = new AgentContextBuilder(agentId, "maf", incidentId);
             var postContext = ctxBuilder.PostToolCall(
                 callId,
@@ -206,19 +243,6 @@ public sealed class McpToolGateway
                 LatencyMs: sw.ElapsedMilliseconds,
                 Error: ex.GetType().Name);
         }
-    }
-
-    private static string ExtractText(CallToolResult result)
-    {
-        if (result.Content is { Count: > 0 })
-        {
-            var texts = result.Content.OfType<TextContentBlock>().Select(b => b.Text).ToArray();
-            if (texts.Length > 0)
-            {
-                return string.Join("\n", texts);
-            }
-        }
-        return "{}";
     }
 
     private static Dictionary<string, object?> DeserializeArgs(string json)

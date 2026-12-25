@@ -264,17 +264,22 @@ public sealed class AgentsOrchestratorTests
     }
 
     [Fact]
-    public async Task OpenAiCompatChatClientUsesGenerousMaxTokensAndParsesUsage()
+    public async Task OfficialOpenAiSdkChatClientUsesConfiguredEndpointModelAndMaxOutputTokens()
     {
         string? capturedBody = null;
+        string? capturedUri = null;
         var handler = new CallbackHttpHandler(async (req, ct) =>
         {
+            capturedUri = req.RequestUri?.ToString();
             capturedBody = await req.Content!.ReadAsStringAsync(ct).ConfigureAwait(false);
             var json = """
                 {
+                  "id": "chatcmpl-test",
+                  "object": "chat.completion",
+                  "created": 1700000000,
                   "model": "@cf/google/gemma-4-26b-a4b-it",
                   "choices": [
-                    { "message": { "role": "assistant", "content": "Root cause confirmed." } }
+                    { "index": 0, "message": { "role": "assistant", "content": "Root cause confirmed." }, "finish_reason": "stop" }
                   ],
                   "usage": { "prompt_tokens": 100, "completion_tokens": 50, "total_tokens": 150 }
                 }
@@ -294,15 +299,21 @@ public sealed class AgentsOrchestratorTests
             })
             .Build();
 
-        var client = new OpenAiCompatChatClient(new StubHttpClientFactory(handler), new AgentsHostOptions(config));
-        var resp = await client.GetResponseAsync([new ChatMessage(ChatRole.User, "Diagnose.")]);
+        var options = new AgentsHostOptions(config);
+        var client = OpenAiChatClientFactory.Create(options, new HttpClient(handler));
+        var resp = await client.GetResponseAsync(
+            [new ChatMessage(ChatRole.User, "Diagnose.")],
+            new ChatOptions { MaxOutputTokens = options.OpenAiMaxTokens });
 
         Assert.Equal("Root cause confirmed.", resp.Text);
         Assert.Equal(150, resp.Usage?.TotalTokenCount);
+        Assert.Contains("api.cloudflare.com", capturedUri, StringComparison.OrdinalIgnoreCase);
         Assert.NotNull(capturedBody);
         using var doc = JsonDocument.Parse(capturedBody!);
-        Assert.True(doc.RootElement.GetProperty("max_tokens").GetInt32() >= 2048);
         Assert.Equal("@cf/google/gemma-4-26b-a4b-it", doc.RootElement.GetProperty("model").GetString());
+        Assert.True(
+            doc.RootElement.TryGetProperty("max_completion_tokens", out var mct) && mct.GetInt32() >= 2048 ||
+            doc.RootElement.TryGetProperty("max_tokens", out var mt) && mt.GetInt32() >= 2048);
     }
 
     private sealed class CallbackHttpHandler(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> fn) : HttpMessageHandler

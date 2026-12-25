@@ -1,8 +1,8 @@
-using System.Text.Json;
-using System.Text.Json.Nodes;
+using Microsoft.Agents.AI;
+using Microsoft.Agents.AI.Hosting;
 using Microsoft.Extensions.AI;
 using SentinelOps.A2A.Hosting;
-using SentinelOps.Contracts;
+using SentinelOps.Policy;
 using SentinelOps.ServiceDefaults;
 using SentinelOps.Skills;
 using SentinelOps.Storage;
@@ -26,10 +26,13 @@ public static class AgentsHostExtensions
         builder.Services.AddSingleton(options);
         builder.Services.AddSingleton<AgentsAuthState>();
         builder.Services.AddSingleton<AgentCardCatalog>();
-        builder.Services.AddSingleton<ITaskOwnershipRegistry, InMemoryTaskOwnershipRegistry>();
+
+        // Official Microsoft.Agents.AI.Hosting.AspNetCore claims-based caller isolation
+        builder.Services.AddHttpContextAccessor();
+        builder.Services.UseClaimsBasedAgentIsolation();
 
         RegisterHttpClient(builder.Services, McpToolGateway.HttpClientName, options.HttpTimeout, primaryHandlerFactory);
-        RegisterHttpClient(builder.Services, OpenAiCompatChatClient.HttpClientName, options.LlmTimeout, primaryHandlerFactory);
+        RegisterHttpClient(builder.Services, OpenAiChatClientFactory.HttpClientName, options.LlmTimeout, primaryHandlerFactory);
         RegisterHttpClient(builder.Services, "upstash-redis", TimeSpan.FromSeconds(10), primaryHandlerFactory);
 
         if (options.IsRedisConfigured)
@@ -64,7 +67,11 @@ public static class AgentsHostExtensions
         }
         else if (options.IsLlmConfigured)
         {
-            builder.Services.AddSingleton<IChatClient, OpenAiCompatChatClient>();
+            builder.Services.AddSingleton<IChatClient>(sp =>
+            {
+                var httpClient = sp.GetRequiredService<IHttpClientFactory>().CreateClient(OpenAiChatClientFactory.HttpClientName);
+                return OpenAiChatClientFactory.Create(options, httpClient);
+            });
         }
 
         builder.Services.AddSingleton<McpToolGateway>();
@@ -80,6 +87,48 @@ public static class AgentsHostExtensions
             sp.GetService<PolicyAuditRepository>(),
             sp.GetService<UpstashDedupeStore>(),
             sp.GetService<UpstashTokenBudgetStore>()));
+
+        // Register official Microsoft.Agents.AI.Hosting.A2A servers for all 5 specialist agents
+        foreach (var def in AgentCardCatalog.Definitions)
+        {
+            builder.Services.AddKeyedSingleton<AIAgent>(def.AgentId, (sp, _) =>
+            {
+                var chat = sp.GetService<IChatClient>() ?? new FallbackLocalChatClient(def.AgentId);
+                var policyOptions = new PolicyInterceptorOptions(
+                    IncidentId: "a2a-direct",
+                    AgentId: def.AgentId,
+                    Target: options.TargetServiceName,
+                    Environment: options.TargetEnvironment);
+
+                var agentOptions = new ChatClientAgentOptions
+                {
+                    Name = def.AgentId,
+                    Description = def.Description,
+                    ChatOptions = new ChatOptions
+                    {
+                        Instructions = $"You are {def.DisplayName} ({def.AgentId}). {def.Description}",
+                        MaxOutputTokens = options.OpenAiMaxTokens
+                    }
+                };
+
+                if (Directory.Exists(options.SkillsDirectory))
+                {
+                    try
+                    {
+                        var skillsProvider = SentinelOpsSkillsFactory.BuildProvider(new SentinelOpsSkillsOptions(options.SkillsDirectory));
+                        agentOptions.AIContextProviders = [skillsProvider];
+                    }
+                    catch
+                    {
+                        // Leave skills optional when working directory has no SKILL.md files.
+                    }
+                }
+
+                return chat.CreateGuardedAgent(policyOptions, agentOptions);
+            });
+
+            builder.Services.AddA2AServer(def.AgentId);
+        }
 
         return builder;
     }
@@ -111,6 +160,7 @@ public static class AgentsHostExtensions
                 redisConfigured = options.IsRedisConfigured,
                 postgresConfigured = options.IsPostgresConfigured,
                 skillsLoaded = skillCount,
+                framework = "Microsoft.Agents.AI.Hosting.A2A + Workflows + OpenAI",
                 agents = catalog.GetStatuses(options).Select(a => new
                 {
                     a.AgentId,
@@ -125,60 +175,17 @@ public static class AgentsHostExtensions
         app.MapGet("/agents", (AgentsHostOptions options, AgentCardCatalog catalog) =>
             Results.Ok(catalog.GetStatuses(options)));
 
-        app.MapGet("/a2a/{agentKey}/.well-known/agent-card.json", (string agentKey, AgentCardCatalog catalog) =>
-            catalog.TryGetCard(agentKey, out var card)
-                ? Results.Json(card, global::A2A.A2AJsonUtilities.DefaultOptions)
-                : Results.NotFound(new { error = $"Unknown agent '{agentKey}'." }));
-
-        app.MapPost("/a2a/{agentKey}", async (
-            string agentKey,
-            HttpContext httpContext,
-            AgentCardCatalog catalog,
-            ITaskOwnershipRegistry ownership,
-            CancellationToken ct) =>
+        // Public ES256-signed AgentCard discovery + official MAF A2A JSON-RPC endpoints
+        foreach (var def in AgentCardCatalog.Definitions)
         {
-            if (!catalog.TryGetDefinition(agentKey, out var definition))
-            {
-                return Results.NotFound(new { error = $"Unknown agent '{agentKey}'." });
-            }
+            var routeKey = def.RouteKey;
+            app.MapGet($"/a2a/{routeKey}/.well-known/agent-card.json", (AgentCardCatalog catalog) =>
+                catalog.TryGetCard(routeKey, out var card)
+                    ? Results.Json(card, global::A2A.A2AJsonUtilities.DefaultOptions)
+                    : Results.NotFound(new { error = $"Unknown agent '{routeKey}'." }));
 
-            var auth = new PrincipalTaskAuthorization(httpContext.User, ownership);
-            if (!auth.IsAuthenticated)
-            {
-                return Results.Unauthorized();
-            }
-
-            string? rpcId = null;
-            try
-            {
-                using var doc = await JsonDocument.ParseAsync(httpContext.Request.Body, cancellationToken: ct).ConfigureAwait(false);
-                if (doc.RootElement.TryGetProperty("id", out var idProp))
-                {
-                    rpcId = idProp.ToString();
-                }
-            }
-            catch (JsonException)
-            {
-                return Results.BadRequest(new { error = "Invalid JSON-RPC payload." });
-            }
-
-            var taskId = $"task-{Guid.NewGuid():N}"[..16];
-            await auth.OnTaskCreatedAsync(taskId, ct).ConfigureAwait(false);
-            catalog.RecordTask(definition.AgentId, "completed");
-
-            return Results.Ok(new JsonObject
-            {
-                ["jsonrpc"] = "2.0",
-                ["id"] = rpcId,
-                ["result"] = new JsonObject
-                {
-                    ["taskId"] = taskId,
-                    ["agentId"] = definition.AgentId,
-                    ["status"] = "completed",
-                    ["schemaVersion"] = ContractValues.CurrentSchemaVersion
-                }
-            });
-        });
+            app.MapA2AJsonRpc(def.AgentId, $"/a2a/{routeKey}");
+        }
 
         app.MapPost("/orchestrator/incidents/run", async (
             RunIncidentRequest request,
@@ -216,5 +223,26 @@ public static class AgentsHostExtensions
         {
             httpBuilder.ConfigurePrimaryHttpMessageHandler(primaryHandlerFactory);
         }
+    }
+
+    private sealed class FallbackLocalChatClient(string agentId) : IChatClient
+    {
+        public Task<ChatResponse> GetResponseAsync(
+            IEnumerable<ChatMessage> messages,
+            ChatOptions? options = null,
+            CancellationToken cancellationToken = default) =>
+            Task.FromResult(new ChatResponse(new ChatMessage(ChatRole.Assistant, $"{agentId}: LLM key not configured.")));
+
+        public async IAsyncEnumerable<ChatResponseUpdate> GetStreamingResponseAsync(
+            IEnumerable<ChatMessage> messages,
+            ChatOptions? options = null,
+            [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken = default)
+        {
+            var resp = await GetResponseAsync(messages, options, cancellationToken).ConfigureAwait(false);
+            yield return new ChatResponseUpdate(ChatRole.Assistant, resp.Text);
+        }
+
+        public object? GetService(Type serviceType, object? serviceKey = null) => null;
+        public void Dispose() { }
     }
 }

@@ -1,7 +1,10 @@
+using System.Net;
+using System.Net.Http.Headers;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json.Nodes;
-using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging.Abstractions;
 using SentinelOps.Contracts;
@@ -14,11 +17,6 @@ namespace SentinelOps.Web.Tests;
 
 public sealed class WebHostIntegrationTests
 {
-    private sealed class EmptyHttpClientFactory : IHttpClientFactory
-    {
-        public HttpClient CreateClient(string name) => new();
-    }
-
     [Fact]
     public void TryExtractClerkIssuerDecodesPublishableKeyCleanly()
     {
@@ -28,7 +26,7 @@ public sealed class WebHostIntegrationTests
     }
 
     [Fact]
-    public async Task ClerkAuthVerifierEnforcesSignatureExpiryAndOperatorAllowList()
+    public async Task OfficialJwtBearerEnforcesSignatureExpiryAndOperatorAllowList()
     {
         using var rsa = RSA.Create(2048);
         var pub = rsa.ExportParameters(includePrivateParameters: false);
@@ -39,6 +37,8 @@ public sealed class WebHostIntegrationTests
                 new JsonObject
                 {
                     ["kty"] = "RSA",
+                    ["use"] = "sig",
+                    ["alg"] = "RS256",
                     ["kid"] = "clerk-kid-1",
                     ["n"] = Base64Url(pub.Modulus!),
                     ["e"] = Base64Url(pub.Exponent!)
@@ -46,47 +46,60 @@ public sealed class WebHostIntegrationTests
             }
         }.ToJsonString();
 
-        var config = new ConfigurationBuilder()
-            .AddInMemoryCollection(new Dictionary<string, string?>
-            {
-                ["CLERK_SECRET_KEY"] = "sk_test_dummy",
-                ["CLERK_ISSUER"] = "https://heroic-glider-7883.clerk.accounts.dev",
-                ["CLERK_JWKS_JSON"] = jwks,
-                ["CLERK_OPERATOR_USER_IDS"] = "user_operator_1"
-            })
-            .Build();
+        var builder = WebApplication.CreateBuilder();
+        builder.WebHost.UseUrls("http://127.0.0.1:0");
+        builder.Configuration.AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["CLERK_SECRET_KEY"] = "sk_test_dummy",
+            ["CLERK_ISSUER"] = "https://heroic-glider-7883.clerk.accounts.dev",
+            ["CLERK_JWKS_JSON"] = jwks,
+            ["CLERK_OPERATOR_USER_IDS"] = "user_operator_1"
+        });
+        builder.AddWebHostServices();
+        await using var app = builder.Build();
+        app.MapWebHostEndpoints();
+        await app.StartAsync();
 
-        var verifier = new ClerkAuthVerifier(new WebHostOptions(config), new EmptyHttpClientFactory());
+        var baseUrl = app.Urls.Single();
+        using var client = new HttpClient { BaseAddress = new Uri(baseUrl) };
 
         // Missing header -> 401
-        var missingCtx = new DefaultHttpContext();
-        var missingRes = await verifier.AuthorizeOperatorAsync(missingCtx.Request);
-        Assert.False(missingRes.Succeeded);
-        Assert.Equal(401, missingRes.StatusCode);
+        using var missingResp = await client.PostAsync(
+            "/api/demo/trigger",
+            new StringContent("{\"scenarioId\":\"bad-deploy\"}", Encoding.UTF8, "application/json"));
+        Assert.Equal(HttpStatusCode.Unauthorized, missingResp.StatusCode);
 
-        // Valid authorized operator -> 200
-        var validToken = IssueRs256Jwt(rsa, "clerk-kid-1", "https://heroic-glider-7883.clerk.accounts.dev", "user_operator_1", DateTimeOffset.UtcNow.AddMinutes(5));
-        var okCtx = new DefaultHttpContext();
-        okCtx.Request.Headers.Authorization = $"Bearer {validToken}";
-        var okRes = await verifier.AuthorizeOperatorAsync(okCtx.Request);
-        Assert.True(okRes.Succeeded);
-        Assert.Equal("user_operator_1", okRes.UserId);
-
-        // Valid signature but not in operator allow-list -> 403
+        // Stranger with valid signature -> 403
         var strangerToken = IssueRs256Jwt(rsa, "clerk-kid-1", "https://heroic-glider-7883.clerk.accounts.dev", "user_stranger", DateTimeOffset.UtcNow.AddMinutes(5));
-        var denyCtx = new DefaultHttpContext();
-        denyCtx.Request.Headers.Authorization = $"Bearer {strangerToken}";
-        var denyRes = await verifier.AuthorizeOperatorAsync(denyCtx.Request);
-        Assert.False(denyRes.Succeeded);
-        Assert.Equal(403, denyRes.StatusCode);
+        using var strangerReq = new HttpRequestMessage(HttpMethod.Post, "/api/demo/trigger")
+        {
+            Content = new StringContent("{\"scenarioId\":\"bad-deploy\"}", Encoding.UTF8, "application/json")
+        };
+        strangerReq.Headers.Authorization = new AuthenticationHeaderValue("Bearer", strangerToken);
+        using var strangerResp = await client.SendAsync(strangerReq);
+        Assert.Equal(HttpStatusCode.Forbidden, strangerResp.StatusCode);
 
         // Expired token -> 401
         var expiredToken = IssueRs256Jwt(rsa, "clerk-kid-1", "https://heroic-glider-7883.clerk.accounts.dev", "user_operator_1", DateTimeOffset.UtcNow.AddMinutes(-10));
-        var expCtx = new DefaultHttpContext();
-        expCtx.Request.Headers.Authorization = $"Bearer {expiredToken}";
-        var expRes = await verifier.AuthorizeOperatorAsync(expCtx.Request);
-        Assert.False(expRes.Succeeded);
-        Assert.Equal(401, expRes.StatusCode);
+        using var expiredReq = new HttpRequestMessage(HttpMethod.Post, "/api/demo/trigger")
+        {
+            Content = new StringContent("{\"scenarioId\":\"bad-deploy\"}", Encoding.UTF8, "application/json")
+        };
+        expiredReq.Headers.Authorization = new AuthenticationHeaderValue("Bearer", expiredToken);
+        using var expiredResp = await client.SendAsync(expiredReq);
+        Assert.Equal(HttpStatusCode.Unauthorized, expiredResp.StatusCode);
+
+        // Authorized operator -> 200
+        var validToken = IssueRs256Jwt(rsa, "clerk-kid-1", "https://heroic-glider-7883.clerk.accounts.dev", "user_operator_1", DateTimeOffset.UtcNow.AddMinutes(5));
+        using var okReq = new HttpRequestMessage(HttpMethod.Post, "/api/demo/trigger")
+        {
+            Content = new StringContent("{\"scenarioId\":\"bad-deploy\"}", Encoding.UTF8, "application/json")
+        };
+        okReq.Headers.Authorization = new AuthenticationHeaderValue("Bearer", validToken);
+        using var okResp = await client.SendAsync(okReq);
+        Assert.Equal(HttpStatusCode.OK, okResp.StatusCode);
+
+        await app.StopAsync();
     }
 
     [Fact]
