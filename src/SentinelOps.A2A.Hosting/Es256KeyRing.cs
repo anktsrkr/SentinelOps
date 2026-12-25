@@ -241,10 +241,113 @@ public sealed class Es256KeyRing : IDisposable
             throw new InvalidOperationException("ActiveKeyId is required to sign an AgentCard.");
         }
 
-        return AgentCardSigning.Sign(card, SigningKey, ActiveKeyId, new AgentCardSigningOptions
+        if (_signingKey is not null)
         {
-            Algorithm = "ES256"
-        });
+            return AgentCardSigning.Sign(card, _signingKey, ActiveKeyId, new AgentCardSigningOptions
+            {
+                Algorithm = "ES256"
+            });
+        }
+
+        if (_managedSigningKey is not null)
+        {
+            using var managed = new ManagedEs256ECDsa(_managedSigningKey);
+            return AgentCardSigning.Sign(card, managed, ActiveKeyId, new AgentCardSigningOptions
+            {
+                Algorithm = "ES256"
+            });
+        }
+
+        throw new InvalidOperationException("No private ES256 signing key is loaded in this key ring.");
+    }
+
+    /// <summary>
+    /// Pure-managed P-256 <see cref="ECDsa"/> adapter backed by BouncyCastle so
+    /// <see cref="AgentCardSigning.Sign"/> works on IIS shared hosting where CNG rejects private key import (0x80070002).
+    /// </summary>
+    private sealed class ManagedEs256ECDsa : ECDsa
+    {
+        private readonly ECPrivateKeyParameters _privateKey;
+        private readonly ECPoint _publicPoint;
+
+        public ManagedEs256ECDsa(ECPrivateKeyParameters privateKey)
+        {
+            _privateKey = privateKey;
+            KeySizeValue = 256;
+            LegalKeySizesValue = [new KeySizes(256, 256, 0)];
+
+            var q = P256Curve.G.Multiply(privateKey.D).Normalize();
+            _publicPoint = new ECPoint
+            {
+                X = ToFixedLengthUnsigned(q.AffineXCoord.ToBigInteger(), 32),
+                Y = ToFixedLengthUnsigned(q.AffineYCoord.ToBigInteger(), 32)
+            };
+        }
+
+        public override ECParameters ExportParameters(bool includePrivateParameters) =>
+            new()
+            {
+                Curve = ECCurve.NamedCurves.nistP256,
+                Q = new ECPoint
+                {
+                    X = (byte[])_publicPoint.X!.Clone(),
+                    Y = (byte[])_publicPoint.Y!.Clone()
+                },
+                D = includePrivateParameters ? ToFixedLengthUnsigned(_privateKey.D, 32) : null
+            };
+
+        protected override byte[] HashData(byte[] data, int offset, int count, HashAlgorithmName hashAlgorithm)
+        {
+            if (hashAlgorithm != HashAlgorithmName.SHA256)
+            {
+                throw new CryptographicException($"Managed ES256 fallback only supports SHA256, got '{hashAlgorithm.Name}'.");
+            }
+            return SHA256.HashData(data.AsSpan(offset, count));
+        }
+
+        protected override bool TryHashData(ReadOnlySpan<byte> data, Span<byte> destination, HashAlgorithmName hashAlgorithm, out int bytesWritten)
+        {
+            if (hashAlgorithm != HashAlgorithmName.SHA256)
+            {
+                bytesWritten = 0;
+                return false;
+            }
+            return SHA256.TryHashData(data, destination, out bytesWritten);
+        }
+
+        public override byte[] SignHash(byte[] hash)
+        {
+            ArgumentNullException.ThrowIfNull(hash);
+            var signer = new ECDsaSigner(new HMacDsaKCalculator(new Sha256Digest()));
+            signer.Init(forSigning: true, _privateKey);
+            var components = signer.GenerateSignature(hash);
+            var r = ToFixedLengthUnsigned(components[0], 32);
+            var s = ToFixedLengthUnsigned(components[1], 32);
+            var sig = new byte[64];
+            Buffer.BlockCopy(r, 0, sig, 0, 32);
+            Buffer.BlockCopy(s, 0, sig, 32, 32);
+            return sig;
+        }
+
+        public override bool TrySignHash(ReadOnlySpan<byte> hash, Span<byte> destination, out int bytesWritten)
+        {
+            if (destination.Length < 64)
+            {
+                bytesWritten = 0;
+                return false;
+            }
+
+            var sig = SignHash(hash.ToArray());
+            sig.CopyTo(destination);
+            bytesWritten = 64;
+            return true;
+        }
+
+        public override bool VerifyHash(byte[] hash, byte[] signature)
+        {
+            using var pub = ECDsa.Create(ExportParameters(includePrivateParameters: false));
+            return pub.VerifyHash(hash, signature);
+        }
     }
 
     /// <summary>

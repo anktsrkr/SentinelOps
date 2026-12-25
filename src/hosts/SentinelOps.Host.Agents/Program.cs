@@ -1,9 +1,9 @@
-using SentinelOps.ServiceDefaults;
+using SentinelOps.Host.Agents;
 
 var builder = WebApplication.CreateBuilder(args);
-builder.AddSentinelOpsDefaults("sentinelops-agents");
+builder.AddAgentsHostServices();
 
 var app = builder.Build();
-app.MapSentinelOpsHealthEndpoints(includeDb: false, includeRedis: true);
+app.MapAgentsHostEndpoints();
 
 app.Run();

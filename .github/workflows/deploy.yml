@@ -42,7 +42,7 @@ jobs:
       - name: Build & typecheck operator dashboard (src/web)
         env:
           VITE_CLERK_PUBLISHABLE_KEY: ${{ vars.VITE_CLERK_PUBLISHABLE_KEY }}
-          VITE_API_MODE: mock
+          VITE_API_MODE: live
           VITE_GRAFANA_URL: ${{ vars.GRAFANA_URL }}
           VITE_CHECKOUT_URL: ${{ vars.CHECKOUT_BASE_URL }}
           VITE_AGENTS_URL: ${{ vars.AGENTS_BASE_URL }}
@@ -123,6 +123,13 @@ jobs:
           GRAFANA_OTLP_AUTH_HEADER: ${{ secrets.GRAFANA_OTLP_AUTH_HEADER }}
           GRAFANA_API_TOKEN: ${{ secrets.GRAFANA_API_TOKEN }}
           GRAFANA_WEBHOOK_SECRET: ${{ secrets.GRAFANA_WEBHOOK_SECRET }}
+          SLACK_SIGNING_SECRET: ${{ secrets.SLACK_SIGNING_SECRET }}
+          DEMO_GITHUB_WEBHOOK_SECRET: ${{ secrets.DEMO_GITHUB_WEBHOOK_SECRET }}
+          CLERK_SECRET_KEY: ${{ secrets.CLERK_SECRET_KEY }}
+          CLERK_OPERATOR_USER_IDS: ${{ vars.CLERK_OPERATOR_USER_IDS }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          OPENAI_BASE_URL: ${{ vars.OPENAI_BASE_URL }}
+          OPENAI_MODEL: ${{ vars.OPENAI_MODEL }}
           CHECKOUT_OPS_KEY: ${{ secrets.CHECKOUT_OPS_KEY }}
           SENTINELOPS_JWKS_JSON: ${{ secrets.SENTINELOPS_JWKS_JSON }}
           SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
@@ -151,6 +158,13 @@ jobs:
                 --arg otlp_auth "$GRAFANA_OTLP_AUTH_HEADER" \
                 --arg otlp_proto "$OTEL_EXPORTER_OTLP_PROTOCOL" \
                 --arg wh_secret "$GRAFANA_WEBHOOK_SECRET" \
+                --arg slack_sig "$SLACK_SIGNING_SECRET" \
+                --arg gh_wh "$DEMO_GITHUB_WEBHOOK_SECRET" \
+                --arg clerk_sk "$CLERK_SECRET_KEY" \
+                --arg clerk_ops "$CLERK_OPERATOR_USER_IDS" \
+                --arg jwks_json "$SENTINELOPS_JWKS_JSON" \
+                --arg jwt_priv_pem "$SENTINELOPS_JWT_PRIVATE_KEY_PEM" \
+                --arg jwt_kid "$SENTINELOPS_JWT_KEY_ID" \
                 --arg web_url "$WEB_BASE_URL" \
                 --arg agents_url "$AGENTS_BASE_URL" \
                 --arg mcp_url "$MCP_BASE_URL" \
@@ -171,24 +185,51 @@ jobs:
                   CHECKOUT_BASE_URL: $checkout_url,
                   GRAFANA_URL: $grafana_url,
                   VITE_CLERK_PUBLISHABLE_KEY: $clerk_pk
-                }' > "$OUT"
+                }
+                + (if $slack_sig != "" then {SLACK_SIGNING_SECRET: $slack_sig} else {} end)
+                + (if $gh_wh != "" then {DEMO_GITHUB_WEBHOOK_SECRET: $gh_wh} else {} end)
+                + (if $clerk_sk != "" then {CLERK_SECRET_KEY: $clerk_sk} else {} end)
+                + (if $clerk_ops != "" then {CLERK_OPERATOR_USER_IDS: $clerk_ops} else {} end)
+                + (if $jwks_json != "" then {SENTINELOPS_JWKS_JSON: $jwks_json} else {} end)
+                + (if $jwt_priv_pem != "" then {SENTINELOPS_JWT_PRIVATE_KEY_PEM: $jwt_priv_pem} else {} end)
+                + (if $jwt_kid != "" then {SENTINELOPS_JWT_KEY_ID: $jwt_kid} else {} end)' > "$OUT"
               ;;
             agents)
               jq -n \
+                --arg neon "$NEON_DATABASE_URL" \
                 --arg upstash_url "$UPSTASH_REDIS_REST_URL" \
                 --arg upstash_tok "$UPSTASH_REDIS_REST_TOKEN" \
                 --arg otlp_ep "$GRAFANA_OTLP_ENDPOINT" \
                 --arg otlp_auth "$GRAFANA_OTLP_AUTH_HEADER" \
                 --arg otlp_proto "$OTEL_EXPORTER_OTLP_PROTOCOL" \
+                --arg web_url "$WEB_BASE_URL" \
+                --arg agents_url "$AGENTS_BASE_URL" \
                 --arg mcp_url "$MCP_BASE_URL" \
+                --arg checkout_url "$CHECKOUT_BASE_URL" \
+                --arg openai_key "$OPENAI_API_KEY" \
+                --arg openai_base "$OPENAI_BASE_URL" \
+                --arg openai_model "$OPENAI_MODEL" \
+                --arg jwks_json "$SENTINELOPS_JWKS_JSON" \
+                --arg jwt_priv_pem "$SENTINELOPS_JWT_PRIVATE_KEY_PEM" \
+                --arg jwt_kid "$SENTINELOPS_JWT_KEY_ID" \
                 '{
                   UPSTASH_REDIS_REST_URL: $upstash_url,
                   UPSTASH_REDIS_REST_TOKEN: $upstash_tok,
                   GRAFANA_OTLP_ENDPOINT: $otlp_ep,
                   GRAFANA_OTLP_AUTH_HEADER: $otlp_auth,
                   OTEL_EXPORTER_OTLP_PROTOCOL: $otlp_proto,
-                  MCP_BASE_URL: $mcp_url
-                }' > "$OUT"
+                  WEB_BASE_URL: $web_url,
+                  AGENTS_BASE_URL: $agents_url,
+                  MCP_BASE_URL: $mcp_url,
+                  CHECKOUT_BASE_URL: $checkout_url
+                }
+                + (if $neon != "" then {NEON_DATABASE_URL: $neon} else {} end)
+                + (if $openai_key != "" then {OPENAI_API_KEY: $openai_key} else {} end)
+                + (if $openai_base != "" then {OPENAI_BASE_URL: $openai_base} else {} end)
+                + (if $openai_model != "" then {OPENAI_MODEL: $openai_model} else {} end)
+                + (if $jwks_json != "" then {SENTINELOPS_JWKS_JSON: $jwks_json} else {} end)
+                + (if $jwt_priv_pem != "" then {SENTINELOPS_JWT_PRIVATE_KEY_PEM: $jwt_priv_pem} else {} end)
+                + (if $jwt_kid != "" then {SENTINELOPS_JWT_KEY_ID: $jwt_kid} else {} end)' > "$OUT"
               ;;
             mcp)
               jq -n \
@@ -354,3 +395,16 @@ jobs:
           probe_diagnostic "web/health/redis" "${WEB_BASE_URL%/}/health/redis"
           probe_diagnostic "agents/health/redis" "${AGENTS_BASE_URL%/}/health/redis"
           probe_diagnostic "checkout/health/db" "${CHECKOUT_BASE_URL%/}/health/db"
+          probe_diagnostic "agents/root" "${AGENTS_BASE_URL%/}/"
+          probe_diagnostic "agents/list" "${AGENTS_BASE_URL%/}/agents"
+          echo "=== agents/orchestrator unauthenticated (diagnostic) ==="
+          curl -sS -m 20 -o /dev/null -w "HTTP_STATUS:%{http_code}\n" -X POST -H "Content-Type: application/json" -d '{}' "${AGENTS_BASE_URL%/}/orchestrator/incidents/run" || true
+          probe_diagnostic "web/api/incidents" "${WEB_BASE_URL%/}/api/incidents"
+          probe_diagnostic "web/api/agents" "${WEB_BASE_URL%/}/api/agents"
+          probe_diagnostic "web/api/audit" "${WEB_BASE_URL%/}/api/audit"
+          echo "=== web/api/approvals unauthenticated (diagnostic) ==="
+          curl -sS -m 20 -o /dev/null -w "HTTP_STATUS:%{http_code}\n" -X POST -H "Content-Type: application/json" -d '{}' "${WEB_BASE_URL%/}/api/approvals/probe/decide" || true
+          echo "=== web/webhooks/slack forged (diagnostic) ==="
+          curl -sS -m 20 -o /dev/null -w "HTTP_STATUS:%{http_code}\n" -X POST -H "Content-Type: application/x-www-form-urlencoded" -d 'payload={}' "${WEB_BASE_URL%/}/webhooks/slack/interactions" || true
+          echo "=== web/webhooks/github forged (diagnostic) ==="
+          curl -sS -m 20 -o /dev/null -w "HTTP_STATUS:%{http_code}\n" -X POST -H "Content-Type: application/json" -d '{}' "${WEB_BASE_URL%/}/webhooks/github" || true

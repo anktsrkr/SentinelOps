@@ -1,10 +1,14 @@
 <Project Sdk="Microsoft.NET.Sdk.Web">
   <PropertyGroup>
     <AspNetCoreHostingModel>InProcess</AspNetCoreHostingModel>
-    <Description>SentinelOps Control Plane web host (Phase 1 smoke endpoints and hybrid SDK validation).</Description>
+    <Description>SentinelOps Control Plane web host (REST API, SSE, Clerk auth, webhooks, React SPA).</Description>
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="..\..\SentinelOps.ServiceDefaults\SentinelOps.ServiceDefaults.csproj" />
+    <ProjectReference Include="..\..\SentinelOps.Contracts\SentinelOps.Contracts.csproj" />
+    <ProjectReference Include="..\..\SentinelOps.Policy\SentinelOps.Policy.csproj" />
+    <ProjectReference Include="..\..\SentinelOps.A2A.Hosting\SentinelOps.A2A.Hosting.csproj" />
+    <ProjectReference Include="..\..\SentinelOps.Storage\SentinelOps.Storage.csproj" />
     <ProjectReference Include="..\..\..\extern\a2a-dotnet\src\A2A\A2A.csproj" />
     <ProjectReference Include="..\..\..\extern\a2a-dotnet\src\A2A.AspNetCore\A2A.AspNetCore.csproj" />
   </ItemGroup>

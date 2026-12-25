@@ -141,6 +141,32 @@ public sealed class A2AHostingSecurityTests
     }
 
     [Fact]
+    public async Task ManagedBouncyCastleSignAgentCardVerifiesAgainstNativeEcdsaJwks()
+    {
+        var (kid, privatePem, publicJwks) = Es256KeyRing.GenerateKeyPairMaterial("managed-card-kid-1");
+        using var managedSigner = Es256KeyRing.FromPemAndJwks(kid, privatePem, publicJwks, preferManagedSigning: true);
+        using var nativeVerifier = Es256KeyRing.FromPinnedJwks(publicJwks);
+        using var wrongVerifier = Es256KeyRing.FromPinnedJwks(Es256KeyRing.GenerateKeyPairMaterial("other-card-kid").PublicJwksJson);
+
+        var card = CreateTestCard("sentinelops-diagnostics");
+        var sig = managedSigner.SignAgentCard(card);
+        Assert.NotNull(sig);
+        Assert.NotEmpty(sig.Signature);
+
+        var verified = await nativeVerifier.VerifyAgentCardAsync(card);
+        Assert.True(verified.IsVerified);
+        Assert.Equal("managed-card-kid-1", verified.KeyId);
+        Assert.Equal("ES256", verified.Algorithm);
+
+        var wrongResult = await wrongVerifier.VerifyAgentCardAsync(card);
+        Assert.False(wrongResult.IsVerified);
+
+        card.Description = "Tampered card";
+        var tamperedResult = await nativeVerifier.VerifyAgentCardAsync(card);
+        Assert.False(tamperedResult.IsVerified);
+    }
+
+    [Fact]
     public async Task TaskAuthorizationIsolatesPrincipalsAndFailsClosedUnauthenticated()
     {
         var store = new InMemoryTaskStore();
