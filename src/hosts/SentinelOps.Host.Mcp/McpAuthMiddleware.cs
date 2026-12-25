@@ -10,6 +10,7 @@ public sealed class McpAuthState : IDisposable
     public string OutboundIssuer { get; }
     public string CheckoutAudience { get; }
     public string? ConfigurationError { get; }
+    public string? OutboundSigningError { get; }
 
     public bool IsInboundConfigured => TrustedKeyRing is not null && ValidationOptions is not null;
     public bool IsOutboundSigningConfigured => SigningKeyRing is not null && !string.IsNullOrWhiteSpace(SigningKeyRing.ActiveKeyId);
@@ -44,7 +45,16 @@ public sealed class McpAuthState : IDisposable
             }
             catch (Exception ex)
             {
-                logger?.LogError("Failed to load outbound ES256 signing key ({ErrorType}).", ex.GetType().Name);
+                var pem = options.PrivateKeyPem ?? string.Empty;
+                OutboundSigningError = $"{ex.GetType().Name}:0x{ex.HResult:X8}";
+                logger?.LogError(
+                    "Failed to load outbound ES256 signing key ({ErrorType}, hresult=0x{HResult:X8}, msg={ErrorMessage}, pemLen={PemLen}, hasCr={HasCr}, hasLf={HasLf}).",
+                    ex.GetType().Name,
+                    ex.HResult,
+                    ex.Message,
+                    pem.Length,
+                    pem.Contains('\r'),
+                    pem.Contains('\n'));
             }
         }
     }

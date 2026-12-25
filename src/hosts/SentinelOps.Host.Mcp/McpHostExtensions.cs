@@ -97,6 +97,7 @@ public static class McpHostExtensions
             status = "ok",
             authConfigured = authState.IsInboundConfigured,
             outboundSigningConfigured = authState.IsOutboundSigningConfigured,
+            outboundSigningError = authState.OutboundSigningError,
             servers = registry.Servers.Select(s => new
             {
                 name = s.ServerName,
