@@ -81,10 +81,7 @@ public static class Es256ServiceJwt
         var payloadB64 = Base64Url.Encode(Encoding.UTF8.GetBytes(payload.ToJsonString()));
         var signingInput = Encoding.ASCII.GetBytes($"{headerB64}.{payloadB64}");
 
-        var signature = keyRing.SigningKey.SignData(
-            signingInput,
-            HashAlgorithmName.SHA256,
-            DSASignatureFormat.IeeeP1363FixedFieldConcatenation);
+        var signature = keyRing.SignDataEs256(signingInput);
 
         return $"{headerB64}.{payloadB64}.{Base64Url.Encode(signature)}";
     }

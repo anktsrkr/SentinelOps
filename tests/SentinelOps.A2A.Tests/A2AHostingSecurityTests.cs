@@ -105,6 +105,42 @@ public sealed class A2AHostingSecurityTests
     }
 
     [Fact]
+    public void ManagedBouncyCastleEs256SigningVerifiesAgainstNativeEcdsaJwks()
+    {
+        var (kid, privatePem, publicJwks) = Es256KeyRing.GenerateKeyPairMaterial("managed-kid-1");
+        using var managedIssuer = Es256KeyRing.FromPemAndJwks(kid, privatePem, publicJwks, preferManagedSigning: true);
+        using var trustedRing = Es256KeyRing.FromPinnedJwks(publicJwks);
+        using var wrongRing = Es256KeyRing.FromPinnedJwks(Es256KeyRing.GenerateKeyPairMaterial("other-kid").PublicJwksJson);
+
+        Assert.True(managedIssuer.HasSigningKey);
+
+        var now = new DateTimeOffset(2026, 12, 25, 0, 0, 0, TimeSpan.Zero);
+        var token = Es256ServiceJwt.IssueToken(
+            managedIssuer,
+            issuer: "sentinelops-mcp",
+            audience: "sentinelops-checkout",
+            subject: "mcp-runtime-ops",
+            lifetime: TimeSpan.FromMinutes(2),
+            now: now);
+
+        var ok = Es256ServiceJwt.ValidateToken(
+            token,
+            trustedRing,
+            new ServiceJwtValidationOptions("sentinelops-mcp", "sentinelops-checkout"),
+            now.AddSeconds(30));
+        Assert.True(ok.Succeeded, ok.FailureReason);
+        Assert.Equal("mcp-runtime-ops", ok.Principal?.FindFirst("sub")?.Value);
+        Assert.Equal("managed-kid-1", ok.Principal?.FindFirst("kid")?.Value);
+
+        var rejected = Es256ServiceJwt.ValidateToken(
+            token,
+            wrongRing,
+            new ServiceJwtValidationOptions("sentinelops-mcp", "sentinelops-checkout"),
+            now);
+        Assert.False(rejected.Succeeded);
+    }
+
+    [Fact]
     public async Task TaskAuthorizationIsolatesPrincipalsAndFailsClosedUnauthenticated()
     {
         var store = new InMemoryTaskStore();

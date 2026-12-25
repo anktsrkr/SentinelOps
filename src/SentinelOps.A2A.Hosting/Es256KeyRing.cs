@@ -2,25 +2,42 @@ using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using A2A;
+using Org.BouncyCastle.Asn1.X9;
+using Org.BouncyCastle.Crypto.Digests;
+using Org.BouncyCastle.Crypto.Parameters;
+using Org.BouncyCastle.Crypto.Signers;
+using Org.BouncyCastle.Math;
+using Org.BouncyCastle.Security;
 
 namespace SentinelOps.A2A.Hosting;
 
 /// <summary>
 /// Manages ES256 (ECDSA P-256) signing keys and pinned public JWKS sets.
 /// Never auto-fetches remote <c>jku</c> URLs.
+/// Uses a pure-managed BouncyCastle signing fallback when Windows CNG refuses key import
+/// (e.g. IIS shared hosting with LoadUserProfile=false, HRESULT 0x80070002).
 /// </summary>
 public sealed class Es256KeyRing : IDisposable
 {
+    private static readonly X9ECParameters P256Curve = ECNamedCurveTable.GetByName("P-256")
+        ?? throw new InvalidOperationException("BouncyCastle P-256 curve definition is unavailable.");
+
     private readonly Dictionary<string, ECDsa> _publicKeys = new(StringComparer.Ordinal);
     private readonly ECDsa? _signingKey;
+    private readonly ECPrivateKeyParameters? _managedSigningKey;
     private bool _disposed;
 
     public string? ActiveKeyId { get; }
 
-    public Es256KeyRing(string? activeKeyId = null, ECDsa? signingKey = null, IReadOnlyDictionary<string, ECDsa>? trustedPublicKeys = null)
+    public Es256KeyRing(
+        string? activeKeyId = null,
+        ECDsa? signingKey = null,
+        IReadOnlyDictionary<string, ECDsa>? trustedPublicKeys = null,
+        ECPrivateKeyParameters? managedSigningKey = null)
     {
         ActiveKeyId = activeKeyId;
         _signingKey = signingKey;
+        _managedSigningKey = managedSigningKey;
 
         if (trustedPublicKeys is not null)
         {
@@ -30,16 +47,35 @@ public sealed class Es256KeyRing : IDisposable
             }
         }
 
-        if (activeKeyId is not null && signingKey is not null && !_publicKeys.ContainsKey(activeKeyId))
+        if (activeKeyId is not null && !_publicKeys.ContainsKey(activeKeyId))
         {
-            var pub = ECDsa.Create();
-            pub.ImportParameters(signingKey.ExportParameters(includePrivateParameters: false));
-            _publicKeys[activeKeyId] = pub;
+            if (signingKey is not null)
+            {
+                var pub = ECDsa.Create();
+                pub.ImportParameters(signingKey.ExportParameters(includePrivateParameters: false));
+                _publicKeys[activeKeyId] = pub;
+            }
+            else if (managedSigningKey is not null)
+            {
+                var q = P256Curve.G.Multiply(managedSigningKey.D).Normalize();
+                var pub = ECDsa.Create(new ECParameters
+                {
+                    Curve = ECCurve.NamedCurves.nistP256,
+                    Q = new ECPoint
+                    {
+                        X = ToFixedLengthUnsigned(q.AffineXCoord.ToBigInteger(), 32),
+                        Y = ToFixedLengthUnsigned(q.AffineYCoord.ToBigInteger(), 32)
+                    }
+                });
+                _publicKeys[activeKeyId] = pub;
+            }
         }
     }
 
     public ECDsa SigningKey =>
-        _signingKey ?? throw new InvalidOperationException("No private ES256 signing key is loaded in this key ring.");
+        _signingKey ?? throw new InvalidOperationException("No native private ES256 signing key is loaded in this key ring.");
+
+    public bool HasSigningKey => _signingKey is not null || _managedSigningKey is not null;
 
     public IReadOnlyCollection<string> TrustedKeyIds => _publicKeys.Keys;
 
@@ -53,18 +89,40 @@ public sealed class Es256KeyRing : IDisposable
         return (kid, privatePem, jwks);
     }
 
-    public static Es256KeyRing FromPemAndJwks(string? keyId, string? privateKeyPem, string? pinnedJwksJson)
+    public static Es256KeyRing FromPemAndJwks(
+        string? keyId,
+        string? privateKeyPem,
+        string? pinnedJwksJson,
+        bool preferManagedSigning = false)
     {
         ECDsa? signing = null;
+        ECPrivateKeyParameters? managedSigning = null;
         if (!string.IsNullOrWhiteSpace(privateKeyPem))
         {
             if (string.IsNullOrWhiteSpace(keyId))
             {
                 throw new ArgumentException("A key ID is required when loading a private ES256 PEM.", nameof(keyId));
             }
-            signing = ECDsa.Create();
-            signing.ImportFromPem(privateKeyPem);
-            ValidateP256(signing);
+
+            if (preferManagedSigning)
+            {
+                managedSigning = ImportManagedP256PrivateKey(privateKeyPem);
+            }
+            else
+            {
+                try
+                {
+                    signing = ECDsa.Create();
+                    signing.ImportFromPem(privateKeyPem);
+                    ValidateP256(signing);
+                }
+                catch (CryptographicException)
+                {
+                    signing?.Dispose();
+                    signing = null;
+                    managedSigning = ImportManagedP256PrivateKey(privateKeyPem);
+                }
+            }
         }
 
         var trusted = new Dictionary<string, ECDsa>(StringComparer.Ordinal);
@@ -76,7 +134,84 @@ public sealed class Es256KeyRing : IDisposable
             }
         }
 
-        return new Es256KeyRing(keyId, signing, trusted);
+        return new Es256KeyRing(keyId, signing, trusted, managedSigning);
+    }
+
+    /// <summary>
+    /// Signs <paramref name="data"/> using ES256 (SHA-256 + P-256 ECDSA, IEEE P1363 64-byte r||s).
+    /// Uses pure-managed BouncyCastle signing when loaded without a native CNG handle.
+    /// </summary>
+    public byte[] SignDataEs256(byte[] data)
+    {
+        ArgumentNullException.ThrowIfNull(data);
+        if (_signingKey is not null)
+        {
+            return _signingKey.SignData(
+                data,
+                HashAlgorithmName.SHA256,
+                DSASignatureFormat.IeeeP1363FixedFieldConcatenation);
+        }
+
+        if (_managedSigningKey is not null)
+        {
+            var hash = SHA256.HashData(data);
+            var signer = new ECDsaSigner(new HMacDsaKCalculator(new Sha256Digest()));
+            signer.Init(forSigning: true, _managedSigningKey);
+            var components = signer.GenerateSignature(hash);
+            var r = ToFixedLengthUnsigned(components[0], 32);
+            var s = ToFixedLengthUnsigned(components[1], 32);
+            var sig = new byte[64];
+            Buffer.BlockCopy(r, 0, sig, 0, 32);
+            Buffer.BlockCopy(s, 0, sig, 32, 32);
+            return sig;
+        }
+
+        throw new InvalidOperationException("No private ES256 signing key is loaded in this key ring.");
+    }
+
+    private static ECPrivateKeyParameters ImportManagedP256PrivateKey(string privateKeyPem)
+    {
+        var pemFields = PemEncoding.Find(privateKeyPem);
+        var label = privateKeyPem.AsSpan(pemFields.Label);
+        var base64 = privateKeyPem.AsSpan(pemFields.Base64Data);
+        var der = new byte[pemFields.DecodedDataLength];
+        if (!Convert.TryFromBase64Chars(base64, der, out var written))
+        {
+            throw new FormatException("Invalid base64 encoding in ES256 private key PEM.");
+        }
+
+        var derBytes = written == der.Length ? der : der[..written];
+        if (label.SequenceEqual("PRIVATE KEY"))
+        {
+            var keyParam = PrivateKeyFactory.CreateKey(derBytes);
+            if (keyParam is not ECPrivateKeyParameters ecPriv)
+            {
+                throw new ArgumentException("ES256 PKCS#8 PEM does not contain an EC private key.");
+            }
+            if (!ecPriv.Parameters.N.Equals(P256Curve.N))
+            {
+                throw new ArgumentException("ES256 requires a P-256 (secp256r1) private key.");
+            }
+            return ecPriv;
+        }
+
+        throw new ArgumentException($"Unsupported PEM label '{label.ToString()}'; expected PKCS#8 'PRIVATE KEY'.");
+    }
+
+    private static byte[] ToFixedLengthUnsigned(BigInteger value, int length)
+    {
+        var raw = value.ToByteArrayUnsigned();
+        if (raw.Length == length)
+        {
+            return raw;
+        }
+        if (raw.Length > length)
+        {
+            throw new CryptographicException($"EC integer exceeds expected {length}-byte length.");
+        }
+        var padded = new byte[length];
+        Buffer.BlockCopy(raw, 0, padded, length - raw.Length, raw.Length);
+        return padded;
     }
 
     public static Es256KeyRing FromPinnedJwks(string pinnedJwksJson)

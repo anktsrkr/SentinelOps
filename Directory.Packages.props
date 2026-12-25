@@ -24,6 +24,9 @@
     <!-- Data -->
     <PackageVersion Include="Npgsql" Version="10.0.4" />
 
+    <!-- Managed ES256 fallback for IIS hosts without CNG user profile (0x80070002) -->
+    <PackageVersion Include="BouncyCastle.Cryptography" Version="2.7.0" />
+
     <!-- OpenTelemetry -->
     <PackageVersion Include="OpenTelemetry.Exporter.OpenTelemetryProtocol" Version="1.22.0" />
     <PackageVersion Include="OpenTelemetry.Extensions.Hosting" Version="1.22.0" />

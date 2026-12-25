@@ -6,6 +6,9 @@
     <FrameworkReference Include="Microsoft.AspNetCore.App" />
   </ItemGroup>
   <ItemGroup>
+    <PackageReference Include="BouncyCastle.Cryptography" />
+  </ItemGroup>
+  <ItemGroup>
     <ProjectReference Include="..\SentinelOps.Contracts\SentinelOps.Contracts.csproj" />
     <ProjectReference Include="..\..\extern\a2a-dotnet\src\A2A\A2A.csproj" />
     <ProjectReference Include="..\..\extern\a2a-dotnet\src\A2A.AspNetCore\A2A.AspNetCore.csproj" />
