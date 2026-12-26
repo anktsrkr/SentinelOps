@@ -198,6 +198,7 @@ public sealed class McpToolGateway
                     JsonElement je => je.GetRawText(),
                     _ => JsonSerializer.Serialize(fnResult, SentinelOpsJson.DefaultOptions)
                 };
+                rawText = UnwrapToolResultEnvelope(rawText, ref isError);
             }
             else
             {
@@ -222,7 +223,7 @@ public sealed class McpToolGateway
 
             var postVerdict = await interceptor.InterceptAsync(postContext, cancellationToken).ConfigureAwait(false);
             var finalText = postVerdict.Decision == Decision.Transform && postVerdict.Transform?.Value is { } transformed
-                ? transformed.ToJsonString()
+                ? (transformed is JsonValue jv && jv.TryGetValue<string>(out var ts) ? ts : transformed.ToJsonString())
                 : SecretScrubber.Scrub(rawText);
 
             return new McpToolOutcome(
@@ -243,6 +244,50 @@ public sealed class McpToolGateway
                 LatencyMs: sw.ElapsedMilliseconds,
                 Error: ex.GetType().Name);
         }
+    }
+
+    public static string UnwrapToolResultEnvelope(string rawText, ref bool isError)
+    {
+        if (string.IsNullOrWhiteSpace(rawText))
+        {
+            return "{}";
+        }
+
+        try
+        {
+            using var doc = JsonDocument.Parse(rawText);
+            if (doc.RootElement.ValueKind != JsonValueKind.Object)
+            {
+                return rawText;
+            }
+
+            if (doc.RootElement.TryGetProperty("isError", out var errProp) && errProp.ValueKind == JsonValueKind.True)
+            {
+                isError = true;
+            }
+
+            if (doc.RootElement.TryGetProperty("content", out var contentProp) &&
+                contentProp.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var block in contentProp.EnumerateArray())
+                {
+                    if (block.ValueKind == JsonValueKind.Object &&
+                        block.TryGetProperty("type", out var typeProp) &&
+                        string.Equals(typeProp.GetString(), "text", StringComparison.OrdinalIgnoreCase) &&
+                        block.TryGetProperty("text", out var textProp) &&
+                        textProp.ValueKind == JsonValueKind.String)
+                    {
+                        return textProp.GetString() ?? "{}";
+                    }
+                }
+            }
+        }
+        catch (JsonException)
+        {
+            // Keep rawText unchanged when payload is plain text.
+        }
+
+        return rawText;
     }
 
     private static Dictionary<string, object?> DeserializeArgs(string json)

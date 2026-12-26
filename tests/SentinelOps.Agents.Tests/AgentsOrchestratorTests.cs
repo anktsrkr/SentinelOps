@@ -570,6 +570,39 @@ public sealed class AgentsOrchestratorTests
         Assert.Contains("if (coupon.Meta is null)", updatedContent, StringComparison.Ordinal);
         Assert.DoesNotContain("coupon.Meta!.DiscountPct", updatedContent, StringComparison.Ordinal);
         Assert.Equal("https://github.com/anktsrkr/sentinelops-checkout-demo/pull/42", result.Incident.PrUrl);
+        Assert.Contains(result.Incident.DagNodes, n => n.Id == "mcp" && n.Label == "mcp-github");
+    }
+
+    [Fact]
+    public void UnwrapToolResultEnvelopeExtractsTextContentAndPropagatesErrorFlag()
+    {
+        var inner = JsonSerializer.Serialize(new
+        {
+            pullRequest = new { url = "https://github.com/anktsrkr/sentinelops-checkout-demo/pull/99" }
+        });
+        var envelope = JsonSerializer.Serialize(new
+        {
+            content = new[] { new { type = "text", text = inner } },
+            isError = false
+        });
+
+        var isErr = false;
+        var unwrapped = McpToolGateway.UnwrapToolResultEnvelope(envelope, ref isErr);
+        Assert.False(isErr);
+        Assert.Equal(inner, unwrapped);
+
+        var errEnvelope = JsonSerializer.Serialize(new
+        {
+            content = new[] { new { type = "text", text = "{\"error\":\"boom\"}" } },
+            isError = true
+        });
+        var errOut = McpToolGateway.UnwrapToolResultEnvelope(errEnvelope, ref isErr);
+        Assert.True(isErr);
+        Assert.Equal("{\"error\":\"boom\"}", errOut);
+
+        var plainErr = false;
+        Assert.Equal(inner, McpToolGateway.UnwrapToolResultEnvelope(inner, ref plainErr));
+        Assert.False(plainErr);
     }
 
     private sealed class CallbackHttpHandler(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> fn) : HttpMessageHandler

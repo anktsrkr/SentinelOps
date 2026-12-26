@@ -85,7 +85,7 @@ public sealed class WebHostOptions
         FaultTrafficCount = Math.Clamp(configuration.GetValue("DEMO_FAULT_TRAFFIC_COUNT", 8), 0, 30);
         DemoFaultInjectionEnabled = configuration.GetValue("DEMO_FAULT_INJECTION_ENABLED", true);
 
-        HttpTimeout = TimeSpan.FromSeconds(Math.Clamp(configuration.GetValue("WEB_HTTP_TIMEOUT_SECONDS", 45), 5, 120));
+        HttpTimeout = TimeSpan.FromSeconds(Math.Clamp(configuration.GetValue("WEB_HTTP_TIMEOUT_SECONDS", 180), 5, 300));
     }
 
     public Es256KeyRing? BuildSigningKeyRing() =>
