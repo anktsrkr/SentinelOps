@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using Microsoft.Agents.AI;
 using Microsoft.Agents.AI.Hosting;
 using Microsoft.Extensions.AI;
@@ -162,6 +163,7 @@ public static class AgentsHostExtensions
                 redisConfigured = options.IsRedisConfigured,
                 postgresConfigured = options.IsPostgresConfigured,
                 skillsLoaded = skillCount,
+                nativeRuntime = ProbeNativeAgentHooks(),
                 framework = "Microsoft.Agents.AI.Hosting.A2A + Workflows + OpenAI",
                 agents = catalog.GetStatuses(options).Select(a => new
                 {
@@ -212,6 +214,52 @@ public static class AgentsHostExtensions
         });
 
         return app;
+    }
+
+    private static object ProbeNativeAgentHooks()
+    {
+        var ffiRelPath = Path.Combine("runtimes", "win-x64", "native", "agent_hooks_ffi.dll");
+        var ffiFullPath = Path.Combine(AppContext.BaseDirectory, ffiRelPath);
+        var ffiExists = File.Exists(ffiFullPath);
+
+        string? vcRuntimeError = null;
+        var vcRuntimeLoaded = TryLoadNative("vcruntime140.dll", out vcRuntimeError);
+
+        string? ffiByNameError = null;
+        var ffiByNameLoaded = TryLoadNative("agent_hooks_ffi", out ffiByNameError);
+
+        string? ffiByPathError = null;
+        var ffiByPathLoaded = ffiExists && TryLoadNative(ffiFullPath, out ffiByPathError);
+
+        return new
+        {
+            processArchitecture = RuntimeInformation.ProcessArchitecture.ToString(),
+            osArchitecture = RuntimeInformation.OSArchitecture.ToString(),
+            is64BitProcess = Environment.Is64BitProcess,
+            ffiFileExists = ffiExists,
+            vcRuntime140Loaded = vcRuntimeLoaded,
+            vcRuntime140Error = vcRuntimeError,
+            ffiByNameLoaded,
+            ffiByNameError,
+            ffiByPathLoaded,
+            ffiByPathError
+        };
+    }
+
+    private static bool TryLoadNative(string nameOrPath, out string? error)
+    {
+        try
+        {
+            var handle = NativeLibrary.Load(nameOrPath);
+            NativeLibrary.Free(handle);
+            error = null;
+            return true;
+        }
+        catch (Exception ex)
+        {
+            error = $"{ex.GetType().Name} (0x{ex.HResult:X8})";
+            return false;
+        }
     }
 
     private static void RegisterHttpClient(
