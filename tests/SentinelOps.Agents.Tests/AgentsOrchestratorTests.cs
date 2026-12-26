@@ -3,6 +3,8 @@ using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using Microsoft.Agents.AI.Workflows;
+using Microsoft.Agents.AI.Workflows.Checkpointing;
 using Microsoft.Extensions.AI;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
@@ -49,9 +51,63 @@ public sealed class AgentsOrchestratorTests
         public void Dispose() { }
     }
 
+    private sealed class TestJsonCheckpointStore : JsonCheckpointStore
+    {
+        private readonly object _gate = new();
+        private readonly List<(string SessionId, string CheckpointId, string? ParentId, JsonElement Value)> _items = [];
+
+        public int CheckpointCount
+        {
+            get
+            {
+                lock (_gate)
+                {
+                    return _items.Count;
+                }
+            }
+        }
+
+        public override ValueTask<CheckpointInfo> CreateCheckpointAsync(string sessionId, JsonElement value, CheckpointInfo? parent = null)
+        {
+            var key = new CheckpointInfo(sessionId, Guid.NewGuid().ToString("N"));
+            lock (_gate)
+            {
+                _items.Add((sessionId, key.CheckpointId, parent?.CheckpointId, value.Clone()));
+            }
+            return ValueTask.FromResult(key);
+        }
+
+        public override ValueTask<JsonElement> RetrieveCheckpointAsync(string sessionId, CheckpointInfo key)
+        {
+            lock (_gate)
+            {
+                var found = _items.FirstOrDefault(x => x.SessionId == sessionId && x.CheckpointId == key.CheckpointId);
+                if (found.CheckpointId is null)
+                {
+                    throw new KeyNotFoundException($"Checkpoint '{key.CheckpointId}' not found for session '{sessionId}'.");
+                }
+                return ValueTask.FromResult(found.Value.Clone());
+            }
+        }
+
+        public override ValueTask<IEnumerable<CheckpointInfo>> RetrieveIndexAsync(string sessionId, CheckpointInfo? withParent = null)
+        {
+            lock (_gate)
+            {
+                // Oldest first, newest last (MAF contract).
+                var matches = _items
+                    .Where(x => x.SessionId == sessionId && (withParent is null || x.ParentId == withParent.CheckpointId))
+                    .Select(x => new CheckpointInfo(x.SessionId, x.CheckpointId))
+                    .ToArray();
+                return ValueTask.FromResult<IEnumerable<CheckpointInfo>>(matches);
+            }
+        }
+    }
+
     private sealed class StubMcpHttpHandler : HttpMessageHandler
     {
         public List<string> CalledTools { get; } = [];
+        public Dictionary<string, JsonElement> CapturedArgs { get; } = new(StringComparer.Ordinal);
         public bool ReturnHealthy { get; set; } = true;
 
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
@@ -93,8 +149,13 @@ public sealed class AgentsOrchestratorTests
 
             if (method == "tools/call")
             {
-                var toolName = root.GetProperty("params").GetProperty("name").GetString() ?? "";
+                var callParams = root.GetProperty("params");
+                var toolName = callParams.GetProperty("name").GetString() ?? "";
                 CalledTools.Add(toolName);
+                if (callParams.TryGetProperty("arguments", out var argsEl))
+                {
+                    CapturedArgs[toolName] = argsEl.Clone();
+                }
 
                 var textPayload = toolName switch
                 {
@@ -104,6 +165,44 @@ public sealed class AgentsOrchestratorTests
                         p95LatencyMs = ReturnHealthy ? 42.0 : 1900.0
                     }),
                     "rollback_release" => JsonSerializer.Serialize(new { status = "rolled_back", releaseVersion = "v2.3.7" }),
+                    "read_repo_file" => JsonSerializer.Serialize(new
+                    {
+                        repo = "anktsrkr/sentinelops-checkout-demo",
+                        path = "src/CheckoutDemo/Promo/PromoEvaluator.cs",
+                        content = """
+                            namespace CheckoutDemo.Promo;
+
+                            public sealed record CouponMeta(int DiscountPct);
+
+                            public sealed record Coupon(string Code, CouponMeta? Meta);
+
+                            public static class PromoEvaluator
+                            {
+                                public static int Evaluate(int amountCents, Coupon? coupon)
+                                {
+                                    if (coupon is null)
+                                    {
+                                        return amountCents;
+                                    }
+
+                                    // v2.3.8 regression: dereferences coupon.Meta without null guard (throws on LEGACY_NULL_META).
+                                    return ApplyDiscount(amountCents, coupon.Meta!.DiscountPct);
+                                }
+
+                                private static int ApplyDiscount(int amountCents, int discountPct) =>
+                                    amountCents - (amountCents * discountPct / 100);
+                            }
+                            """
+                    }),
+                    "open_fix_pr" => JsonSerializer.Serialize(new
+                    {
+                        pullRequest = new
+                        {
+                            number = 42,
+                            url = "https://github.com/anktsrkr/sentinelops-checkout-demo/pull/42",
+                            state = "open"
+                        }
+                    }),
                     _ => JsonSerializer.Serialize(new { ok = true, tool = toolName })
                 };
 
@@ -162,14 +261,18 @@ public sealed class AgentsOrchestratorTests
         var gateway = new McpToolGateway(factory, options, authState, NullLogger<McpToolGateway>.Instance);
         var bus = new InProcessIncidentEventBus();
         var chat = new FakeChatClient(p => $"Synthesized: {p.Split('\n').FirstOrDefault()}");
+        var sharedStore = new TestJsonCheckpointStore();
+        var jsonOptions = PostgresJsonCheckpointStore.CreateJsonOptions();
 
-        var orchestrator = new IncidentOrchestrator(
+        // Instance A runs alert and pauses at the RequestPort Tier2ApprovalGate checkpoint.
+        var orchestratorA = new IncidentOrchestrator(
             options,
             gateway,
             catalog,
             bus,
             NullLogger<IncidentOrchestrator>.Instance,
-            chatClient: chat);
+            chatClient: chat,
+            checkpointManager: CheckpointManager.CreateJson(sharedStore, jsonOptions));
 
         var now = DateTimeOffset.UtcNow;
         var initial = new IncidentRecord(
@@ -196,7 +299,7 @@ public sealed class AgentsOrchestratorTests
             ScenarioId: "bad-deploy");
 
         // Run alert -> must pause at Tier 2 approval gate, MUST NOT execute rollback_release yet.
-        var runResult = await orchestrator.RunAlertAsync(initial);
+        var runResult = await orchestratorA.RunAlertAsync(initial);
         Assert.True(runResult.Accepted);
         Assert.Equal(IncidentStatus.AwaitingApproval, runResult.Incident.Status);
         Assert.NotNull(runResult.Incident.Approval);
@@ -204,6 +307,17 @@ public sealed class AgentsOrchestratorTests
         Assert.DoesNotContain("rollback_release", stubMcp.CalledTools);
         Assert.Contains(runResult.AuditEntries, a => a.ToolName == "rollback_release" && a.Verdict == PolicyVerdict.BlockForApproval);
         Assert.True(runResult.Incident.TokensUsed > 0);
+        Assert.True(sharedStore.CheckpointCount >= 1);
+
+        // Simulate IIS app pool recycle: brand-new Instance B backed only by sharedStore.
+        var orchestratorB = new IncidentOrchestrator(
+            options,
+            gateway,
+            catalog,
+            bus,
+            NullLogger<IncidentOrchestrator>.Instance,
+            chatClient: chat,
+            checkpointManager: CheckpointManager.CreateJson(sharedStore, jsonOptions));
 
         // Tampered digest MUST be rejected fail-closed.
         var badDigest = runResult.Incident.Approval.PayloadSha256[..^1] +
@@ -216,14 +330,14 @@ public sealed class AgentsOrchestratorTests
             Actor: "alice",
             Channel: ContractValues.DecisionChannel.Dashboard,
             DecidedAt: DateTimeOffset.UtcNow);
-        var tamperedResult = await orchestrator.ResumeAfterApprovalAsync(runResult.Incident, tamperedDecision);
+        var tamperedResult = await orchestratorB.ResumeAfterApprovalAsync(runResult.Incident, tamperedDecision);
         Assert.False(tamperedResult.Accepted);
         Assert.Contains("mismatch", tamperedResult.Error, StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain("rollback_release", stubMcp.CalledTools);
 
-        // Matching digest MUST execute rollback_release, verify SLO soak, and resolve incident.
+        // Matching digest MUST resume from checkpoint, execute rollback_release, verify SLO soak, and resolve incident.
         var validDecision = tamperedDecision with { PayloadSha256 = runResult.Incident.Approval.PayloadSha256 };
-        var resumeResult = await orchestrator.ResumeAfterApprovalAsync(runResult.Incident, validDecision);
+        var resumeResult = await orchestratorB.ResumeAfterApprovalAsync(runResult.Incident, validDecision);
         Assert.True(resumeResult.Accepted);
         Assert.Equal(IncidentStatus.Resolved, resumeResult.Incident.Status);
         Assert.Contains("rollback_release", stubMcp.CalledTools);
@@ -387,6 +501,75 @@ public sealed class AgentsOrchestratorTests
             e.Type == ContractValues.SseEventType.A2AMessage &&
             e.Payload.TryGetValue("llmStatus", out var s) &&
             s.GetString()?.StartsWith("fallback:JsonException", StringComparison.Ordinal) == true);
+    }
+
+    [Fact]
+    public async Task CodeBugOpensFixPrAndPopulatesPrUrl()
+    {
+        var (kid, pem, jwks) = Es256KeyRing.GenerateKeyPairMaterial("agents-pr-1");
+        var config = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["SENTINELOPS_JWKS_JSON"] = jwks,
+                ["SENTINELOPS_JWT_PRIVATE_KEY_PEM"] = pem,
+                ["SENTINELOPS_JWT_KEY_ID"] = kid,
+                ["MCP_BASE_URL"] = "https://mcp.stub.local",
+                ["AGENTS_SOAK_SECONDS"] = "0",
+                ["SKILLS_DIRECTORY"] = Path.Combine(AppContext.BaseDirectory, "skills")
+            })
+            .Build();
+
+        var options = new AgentsHostOptions(config);
+        using var authState = new AgentsAuthState(options);
+        var catalog = new AgentCardCatalog(options, authState);
+        var stubMcp = new StubMcpHttpHandler();
+        var gateway = new McpToolGateway(new StubHttpClientFactory(stubMcp), options, authState, NullLogger<McpToolGateway>.Instance);
+        var chat = new FakeChatClient(p => $"Synthesized: {p.Split('\n').FirstOrDefault()}");
+        var orchestrator = new IncidentOrchestrator(
+            options,
+            gateway,
+            catalog,
+            new InProcessIncidentEventBus(),
+            NullLogger<IncidentOrchestrator>.Instance,
+            chatClient: chat,
+            checkpointManager: CheckpointManager.CreateJson(new TestJsonCheckpointStore(), PostgresJsonCheckpointStore.CreateJsonOptions()));
+
+        var now = DateTimeOffset.UtcNow;
+        var initial = new IncidentRecord(
+            Id: "INC-BUG-042",
+            Title: "NullReferenceException in PromoEvaluator on LEGACY_NULL_META",
+            Status: IncidentStatus.AlertReceived,
+            Category: IncidentCategory.Unknown,
+            Severity: ContractValues.Severity.Warning,
+            ServiceName: "sentinelops-checkout",
+            StartedAt: now,
+            TokensUsed: 0,
+            TokenBudget: 12000,
+            Alert: new AlertEnvelope(
+                "fp-code-bug-42",
+                "sentinelops-checkout",
+                ContractValues.Severity.Warning,
+                "NullReferenceException in PromoEvaluator.cs:39 for LEGACY_NULL_META coupon",
+                now,
+                "trace-bug-42",
+                new Dictionary<string, string> { ["scenario"] = "code-bug" }),
+            DagNodes: [],
+            DagEdges: [],
+            Timeline: [],
+            ScenarioId: "code-bug");
+
+        var result = await orchestrator.RunAlertAsync(initial);
+        Assert.True(result.Accepted);
+        Assert.Equal(IncidentStatus.Resolved, result.Incident.Status);
+        Assert.Contains("read_repo_file", stubMcp.CalledTools);
+        Assert.Contains("open_fix_pr", stubMcp.CalledTools);
+        Assert.True(stubMcp.CapturedArgs.TryGetValue("open_fix_pr", out var prArgs));
+        Assert.StartsWith("fix/", prArgs.GetProperty("headBranch").GetString(), StringComparison.Ordinal);
+        Assert.Equal("src/CheckoutDemo/Promo/PromoEvaluator.cs", prArgs.GetProperty("filePath").GetString());
+        var updatedContent = prArgs.GetProperty("updatedContent").GetString() ?? "";
+        Assert.Contains("if (coupon.Meta is null)", updatedContent, StringComparison.Ordinal);
+        Assert.DoesNotContain("coupon.Meta!.DiscountPct", updatedContent, StringComparison.Ordinal);
+        Assert.Equal("https://github.com/anktsrkr/sentinelops-checkout-demo/pull/42", result.Incident.PrUrl);
     }
 
     private sealed class CallbackHttpHandler(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> fn) : HttpMessageHandler

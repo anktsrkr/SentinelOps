@@ -59,6 +59,7 @@ public static class AgentsHostExtensions
             builder.Services.AddSingleton(sp => new IncidentRepository(sp.GetRequiredService<PostgresConnectionFactory>()));
             builder.Services.AddSingleton(sp => new ApprovalRepository(sp.GetRequiredService<PostgresConnectionFactory>()));
             builder.Services.AddSingleton(sp => new PolicyAuditRepository(sp.GetRequiredService<PostgresConnectionFactory>()));
+            builder.Services.AddSingleton(sp => new PostgresCheckpointStore(sp.GetRequiredService<PostgresConnectionFactory>()));
         }
 
         if (chatClientOverride is not null)
@@ -86,7 +87,8 @@ public static class AgentsHostExtensions
             sp.GetService<ApprovalRepository>(),
             sp.GetService<PolicyAuditRepository>(),
             sp.GetService<UpstashDedupeStore>(),
-            sp.GetService<UpstashTokenBudgetStore>()));
+            sp.GetService<UpstashTokenBudgetStore>(),
+            sp.GetService<PostgresCheckpointStore>()));
 
         // Register official Microsoft.Agents.AI.Hosting.A2A servers for all 5 specialist agents
         foreach (var def in AgentCardCatalog.Definitions)

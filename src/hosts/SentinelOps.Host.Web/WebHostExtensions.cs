@@ -94,9 +94,11 @@ public static class WebHostExtensions
         });
 
         RegisterHttpClient(builder.Services, AgentsDispatcherClient.HttpClientName, options.HttpTimeout, primaryHandlerFactory);
+        RegisterHttpClient(builder.Services, CheckoutFaultClient.HttpClientName, TimeSpan.FromSeconds(15), primaryHandlerFactory);
         RegisterHttpClient(builder.Services, "upstash-redis", TimeSpan.FromSeconds(10), primaryHandlerFactory);
 
         builder.Services.AddSingleton<AgentsDispatcherClient>();
+        builder.Services.AddSingleton<CheckoutFaultClient>();
 
         if (options.IsRedisConfigured)
         {
@@ -202,7 +204,9 @@ public static class WebHostExtensions
             ClaimsPrincipal user,
             DemoTriggerRequest request,
             WebStateService state,
+            CheckoutFaultClient faultClient,
             AgentsDispatcherClient dispatcher,
+            ILogger<Program> logger,
             CancellationToken ct) =>
         {
             var actor = ResolveActorLabel(user) ?? request.Actor ?? "operator";
@@ -210,24 +214,44 @@ public static class WebHostExtensions
             await state.SaveIncidentAsync(incident, ct).ConfigureAwait(false);
             await EmitAlertReceivedAsync(state, incident, ct).ConfigureAwait(false);
 
-            var dispatch = await dispatcher.RunIncidentAsync(incident, ct).ConfigureAwait(false);
-            if (dispatch.Incident is not null)
+            var scenarioId = incident.ScenarioId ?? request.ScenarioId;
+            _ = Task.Run(async () =>
             {
-                incident = dispatch.Incident;
-                await state.SaveIncidentAsync(incident, ct).ConfigureAwait(false);
-            }
-            else if (!dispatch.Accepted)
-            {
-                incident = incident with { Status = IncidentStatus.EscalatedHuman };
-                await state.SaveIncidentAsync(incident, ct).ConfigureAwait(false);
-                await EmitEscalatedAsync(state, incident, dispatch.Error ?? "Agents dispatch failed.", ct).ConfigureAwait(false);
-            }
-            if (dispatch.AuditEntries is { Count: > 0 })
-            {
-                await state.AppendAuditEntriesAsync(dispatch.AuditEntries, ct).ConfigureAwait(false);
-            }
+                try
+                {
+                    var faultResult = await faultClient.InjectAndGenerateTrafficAsync(scenarioId, CancellationToken.None).ConfigureAwait(false);
+                    logger.LogInformation(
+                        "Demo fault injection for {IncidentId} ({ScenarioId}): attempted={Attempted}, injected={InjectSucceeded}, traffic={TrafficSent}, errors={ErrorResponses}, note={Note}",
+                        incident.Id, scenarioId, faultResult.Attempted, faultResult.InjectSucceeded, faultResult.TrafficSent, faultResult.ErrorResponses, faultResult.Note);
 
-            return Results.Json(incident, SentinelOpsJson.DefaultOptions);
+                    if (faultResult.Attempted)
+                    {
+                        await EmitFaultInjectionEventAsync(state, incident, scenarioId, faultResult, CancellationToken.None).ConfigureAwait(false);
+                    }
+
+                    var dispatch = await dispatcher.RunIncidentAsync(incident, CancellationToken.None).ConfigureAwait(false);
+                    if (dispatch.Incident is not null)
+                    {
+                        await state.SaveIncidentAsync(dispatch.Incident, CancellationToken.None).ConfigureAwait(false);
+                    }
+                    else if (!dispatch.Accepted)
+                    {
+                        var escalated = incident with { Status = IncidentStatus.EscalatedHuman };
+                        await state.SaveIncidentAsync(escalated, CancellationToken.None).ConfigureAwait(false);
+                        await EmitEscalatedAsync(state, escalated, dispatch.Error ?? "Agents dispatch failed.", CancellationToken.None).ConfigureAwait(false);
+                    }
+                    if (dispatch.AuditEntries is { Count: > 0 })
+                    {
+                        await state.AppendAuditEntriesAsync(dispatch.AuditEntries, CancellationToken.None).ConfigureAwait(false);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    logger.LogError(ex, "Background demo trigger dispatch failed for incident {IncidentId}.", incident.Id);
+                }
+            });
+
+            return Results.Json(incident, SentinelOpsJson.DefaultOptions, statusCode: StatusCodes.Status202Accepted);
         }).RequireAuthorization(OperatorPolicyName);
 
         app.MapPost("/api/approvals/{approvalId}/decide", async (
@@ -318,21 +342,32 @@ public static class WebHostExtensions
                             await EmitAlertReceivedAsync(state, incident, ct).ConfigureAwait(false);
                             createdIds.Add(incident.Id);
 
-                            var dispatched = await dispatcher.RunIncidentAsync(incident, ct).ConfigureAwait(false);
-                            if (dispatched.Incident is not null)
+                            var capturedIncident = incident;
+                            _ = Task.Run(async () =>
                             {
-                                await state.SaveIncidentAsync(dispatched.Incident, ct).ConfigureAwait(false);
-                            }
-                            else if (!dispatched.Accepted)
-                            {
-                                var escalated = incident with { Status = IncidentStatus.EscalatedHuman };
-                                await state.SaveIncidentAsync(escalated, ct).ConfigureAwait(false);
-                                await EmitEscalatedAsync(state, escalated, dispatched.Error ?? "Agents dispatch failed.", ct).ConfigureAwait(false);
-                            }
-                            if (dispatched.AuditEntries is { Count: > 0 })
-                            {
-                                await state.AppendAuditEntriesAsync(dispatched.AuditEntries, ct).ConfigureAwait(false);
-                            }
+                                try
+                                {
+                                    var dispatched = await dispatcher.RunIncidentAsync(capturedIncident, CancellationToken.None).ConfigureAwait(false);
+                                    if (dispatched.Incident is not null)
+                                    {
+                                        await state.SaveIncidentAsync(dispatched.Incident, CancellationToken.None).ConfigureAwait(false);
+                                    }
+                                    else if (!dispatched.Accepted)
+                                    {
+                                        var escalated = capturedIncident with { Status = IncidentStatus.EscalatedHuman };
+                                        await state.SaveIncidentAsync(escalated, CancellationToken.None).ConfigureAwait(false);
+                                        await EmitEscalatedAsync(state, escalated, dispatched.Error ?? "Agents dispatch failed.", CancellationToken.None).ConfigureAwait(false);
+                                    }
+                                    if (dispatched.AuditEntries is { Count: > 0 })
+                                    {
+                                        await state.AppendAuditEntriesAsync(dispatched.AuditEntries, CancellationToken.None).ConfigureAwait(false);
+                                    }
+                                }
+                                catch (Exception ex)
+                                {
+                                    logger.LogError(ex, "Background Alertmanager dispatch failed for incident {IncidentId}.", capturedIncident.Id);
+                                }
+                            });
                         }
                     }
                 }
@@ -553,9 +588,10 @@ public static class WebHostExtensions
             await ctx.Response.Body.FlushAsync(ct).ConfigureAwait(false);
 
             await using var enumerator = state.EventBus.SubscribeAsync(ct).GetAsyncEnumerator(ct);
-            using var heartbeat = new PeriodicTimer(TimeSpan.FromSeconds(15));
+            using var pollTimer = new PeriodicTimer(TimeSpan.FromSeconds(3));
+            var tickCount = 0;
             var nextLocalTask = enumerator.MoveNextAsync().AsTask();
-            var nextTickTask = heartbeat.WaitForNextTickAsync(ct).AsTask();
+            var nextTickTask = pollTimer.WaitForNextTickAsync(ct).AsTask();
 
             while (!ct.IsCancellationRequested)
             {
@@ -574,6 +610,7 @@ public static class WebHostExtensions
                 else
                 {
                     if (!await nextTickTask.ConfigureAwait(false)) break;
+                    tickCount++;
                     if (state.RedisEventLog is not null)
                     {
                         try
@@ -591,9 +628,13 @@ public static class WebHostExtensions
                         catch { }
                     }
 
-                    await ctx.Response.WriteAsync(": ping\n\n", ct).ConfigureAwait(false);
-                    await ctx.Response.Body.FlushAsync(ct).ConfigureAwait(false);
-                    nextTickTask = heartbeat.WaitForNextTickAsync(ct).AsTask();
+                    if (tickCount % 5 == 0)
+                    {
+                        await ctx.Response.WriteAsync(": ping\n\n", ct).ConfigureAwait(false);
+                        await ctx.Response.Body.FlushAsync(ct).ConfigureAwait(false);
+                    }
+
+                    nextTickTask = pollTimer.WaitForNextTickAsync(ct).AsTask();
                 }
             }
         }
@@ -617,6 +658,29 @@ public static class WebHostExtensions
         var evt = new SseEvent(
             $"evt-{Guid.NewGuid():N}"[..16], incident.Id,
             ContractValues.SseEventType.AlertReceived, IncidentStatus.AlertReceived,
+            payload, DateTimeOffset.UtcNow, TraceCorrelationId: incident.Alert.TraceCorrelationId);
+        await state.PublishEventAsync(evt, ct).ConfigureAwait(false);
+    }
+
+    private static async Task EmitFaultInjectionEventAsync(
+        WebStateService state,
+        IncidentRecord incident,
+        string scenarioId,
+        FaultInjectionResult faultResult,
+        CancellationToken ct)
+    {
+        var payload = new Dictionary<string, JsonElement>
+        {
+            ["source"] = JsonSerializer.SerializeToElement("checkout-fault-client"),
+            ["scenarioId"] = JsonSerializer.SerializeToElement(scenarioId),
+            ["injectSucceeded"] = JsonSerializer.SerializeToElement(faultResult.InjectSucceeded),
+            ["trafficSent"] = JsonSerializer.SerializeToElement(faultResult.TrafficSent),
+            ["errorResponses"] = JsonSerializer.SerializeToElement(faultResult.ErrorResponses),
+            ["note"] = JsonSerializer.SerializeToElement(faultResult.Note ?? string.Empty)
+        };
+        var evt = new SseEvent(
+            $"evt-{Guid.NewGuid():N}"[..16], incident.Id,
+            ContractValues.SseEventType.StageStarted, IncidentStatus.AlertReceived,
             payload, DateTimeOffset.UtcNow, TraceCorrelationId: incident.Alert.TraceCorrelationId);
         await state.PublishEventAsync(evt, ct).ConfigureAwait(false);
     }

@@ -26,6 +26,35 @@ public sealed record OrchestratorResult(
 /// </summary>
 public sealed class IncidentOrchestrator
 {
+    private const string IncidentStateScope = "sentinelops-incident";
+    private const string IncidentStateKey = "incident";
+    private const string ApprovalPortId = "Tier2ApprovalGate";
+    private const string PromoEvaluatorPath = "src/CheckoutDemo/Promo/PromoEvaluator.cs";
+    private const string PromoEvaluatorTemplate = """
+        namespace CheckoutDemo.Promo;
+
+        public sealed record CouponMeta(int DiscountPct);
+
+        public sealed record Coupon(string Code, CouponMeta? Meta);
+
+        public static class PromoEvaluator
+        {
+            public static int Evaluate(int amountCents, Coupon? coupon)
+            {
+                if (coupon is null)
+                {
+                    return amountCents;
+                }
+
+                // v2.3.8 regression: dereferences coupon.Meta without null guard (throws on LEGACY_NULL_META).
+                return ApplyDiscount(amountCents, coupon.Meta!.DiscountPct);
+            }
+
+            private static int ApplyDiscount(int amountCents, int discountPct) =>
+                amountCents - (amountCents * discountPct / 100);
+        }
+        """;
+
     private readonly AgentsHostOptions _options;
     private readonly IChatClient? _chatClient;
     private readonly McpToolGateway _mcpGateway;
@@ -36,6 +65,7 @@ public sealed class IncidentOrchestrator
     private readonly PolicyAuditRepository? _auditRepo;
     private readonly UpstashDedupeStore? _dedupeStore;
     private readonly UpstashTokenBudgetStore? _tokenBudgetStore;
+    private readonly CheckpointManager _checkpointManager;
     private readonly AgentSkillsProvider? _skillsProvider;
     private readonly ILogger<IncidentOrchestrator> _logger;
 
@@ -50,7 +80,9 @@ public sealed class IncidentOrchestrator
         ApprovalRepository? approvalRepo = null,
         PolicyAuditRepository? auditRepo = null,
         UpstashDedupeStore? dedupeStore = null,
-        UpstashTokenBudgetStore? tokenBudgetStore = null)
+        UpstashTokenBudgetStore? tokenBudgetStore = null,
+        PostgresCheckpointStore? checkpointStore = null,
+        CheckpointManager? checkpointManager = null)
     {
         _options = options;
         _mcpGateway = mcpGateway;
@@ -63,6 +95,10 @@ public sealed class IncidentOrchestrator
         _auditRepo = auditRepo;
         _dedupeStore = dedupeStore;
         _tokenBudgetStore = tokenBudgetStore;
+        _checkpointManager = checkpointManager
+            ?? (checkpointStore is not null
+                ? CheckpointManager.CreateJson(new PostgresJsonCheckpointStore(checkpointStore), PostgresJsonCheckpointStore.CreateJsonOptions())
+                : CheckpointManager.CreateInMemory());
 
         if (Directory.Exists(_options.SkillsDirectory))
         {
@@ -84,28 +120,22 @@ public sealed class IncidentOrchestrator
         ArgumentNullException.ThrowIfNull(initialIncident);
 
         var runContext = new IncidentRunContext(initialIncident);
-        var approvalPort = RequestPort.Create<ApprovalRequest, ApprovalDecision>("Tier2ApprovalGate");
-
-        var triage = new StageExecutor<IncidentRecord, IncidentRecord>("a2a-triage", (inc, ct) => ExecuteTriageAsync(inc, runContext, ct));
-        var diagnostics = new StageExecutor<IncidentRecord, IncidentRecord>("a2a-diagnostics", (inc, ct) => ExecuteDiagnosticsAsync(inc, runContext, ct));
-        var remediation = new StageExecutor<IncidentRecord, IncidentRecord>("a2a-remediation", (inc, ct) => ExecuteRemediationPlanAsync(inc, runContext, ct));
-
-        var workflow = new WorkflowBuilder(triage)
-            .AddEdge(triage, diagnostics)
-            .AddEdge(diagnostics, remediation)
-            .WithOutputFrom(remediation)
-            .Build();
+        var workflow = BuildIncidentWorkflow(runContext);
 
         IncidentRecord? resultIncident = null;
+        RequestInfoEvent? pendingApprovalRequest = null;
         string? workflowError = null;
         await using var run = await InProcessExecution
-            .RunStreamingAsync(workflow, initialIncident, CheckpointManager.Default, cancellationToken: cancellationToken)
+            .RunStreamingAsync(workflow, initialIncident, _checkpointManager, sessionId: initialIncident.Id, cancellationToken: cancellationToken)
             .ConfigureAwait(false);
 
-        await foreach (var evt in run.WatchStreamAsync(cancellationToken).ConfigureAwait(false))
+        await foreach (var evt in run.WatchStreamAsync(blockOnPendingRequest: false, cancellationToken).ConfigureAwait(false))
         {
             switch (evt)
             {
+                case RequestInfoEvent reqEvt when string.Equals(reqEvt.Request.PortInfo.PortId, ApprovalPortId, StringComparison.Ordinal):
+                    pendingApprovalRequest = reqEvt;
+                    break;
                 case WorkflowOutputEvent output when output.Data is IncidentRecord rec:
                     resultIncident = rec;
                     break;
@@ -120,9 +150,24 @@ public sealed class IncidentOrchestrator
             }
         }
 
-        if (workflowError is not null || resultIncident is null)
+        if (workflowError is not null)
         {
-            var errMsg = workflowError ?? "Workflow completed without producing an incident output.";
+            runContext.LastError = workflowError;
+            var escalated = runContext.Current with { Status = IncidentStatus.EscalatedHuman };
+            await PersistAndEmitAsync(escalated, ContractValues.SseEventType.IncidentEscalated, workflowError, runContext.Timeline, cancellationToken)
+                .ConfigureAwait(false);
+            return new OrchestratorResult(false, escalated with { Timeline = runContext.Timeline }, runContext.AuditEntries, workflowError);
+        }
+
+        if (pendingApprovalRequest is not null)
+        {
+            var paused = runContext.Current with { Timeline = runContext.Timeline };
+            return new OrchestratorResult(true, paused, runContext.AuditEntries);
+        }
+
+        if (resultIncident is null)
+        {
+            const string errMsg = "Workflow completed without producing an incident output.";
             runContext.LastError = errMsg;
             var escalated = runContext.Current with { Status = IncidentStatus.EscalatedHuman };
             await PersistAndEmitAsync(escalated, ContractValues.SseEventType.IncidentEscalated, errMsg, runContext.Timeline, cancellationToken)
@@ -130,55 +175,11 @@ public sealed class IncidentOrchestrator
             return new OrchestratorResult(false, escalated with { Timeline = runContext.Timeline }, runContext.AuditEntries, errMsg);
         }
 
-        if (resultIncident.Status == IncidentStatus.AwaitingApproval && resultIncident.Approval is not null)
+        if (resultIncident.Status == IncidentStatus.EscalatedHuman && resultIncident.Plan is not { Actions.Count: > 0 })
         {
-            // Explicitly validate the RequestPort gate contract (paused for external ApprovalDecision).
-            _ = approvalPort;
-            return new OrchestratorResult(true, resultIncident with { Timeline = runContext.Timeline }, runContext.AuditEntries);
-        }
-
-        if (resultIncident.Plan is not { Actions.Count: > 0 })
-        {
-            var errMsg = "Remediation workflow completed without a plan; aborting verification.";
+            const string errMsg = "Remediation workflow completed without a plan; aborting verification.";
             runContext.LastError = errMsg;
-            var escalated = resultIncident with { Status = IncidentStatus.EscalatedHuman };
-            await PersistAndEmitAsync(escalated, ContractValues.SseEventType.IncidentEscalated, errMsg, runContext.Timeline, cancellationToken)
-                .ConfigureAwait(false);
-            return new OrchestratorResult(false, escalated with { Timeline = runContext.Timeline }, runContext.AuditEntries, errMsg);
-        }
-
-        // Tier 0/1 reversible auto-execution flows directly through verification & postmortem workflow.
-        var verifyWorkflow = BuildVerificationWorkflow(runContext);
-        await using var vRun = await InProcessExecution
-            .RunStreamingAsync(verifyWorkflow, resultIncident, cancellationToken: cancellationToken)
-            .ConfigureAwait(false);
-
-        string? verifyError = null;
-        await foreach (var evt in vRun.WatchStreamAsync(cancellationToken).ConfigureAwait(false))
-        {
-            switch (evt)
-            {
-                case WorkflowOutputEvent output when output.Data is IncidentRecord rec:
-                    resultIncident = rec;
-                    break;
-                case ExecutorFailedEvent failed:
-                    verifyError = SecretScrubber.Scrub($"Verification executor '{failed.ExecutorId}' failed: {failed.Data?.GetType().Name}: {failed.Data?.Message}");
-                    _logger.LogError("Verification executor failed: {Error}", verifyError);
-                    break;
-                case WorkflowErrorEvent err:
-                    verifyError = SecretScrubber.Scrub($"Verification workflow error: {err.Exception?.GetType().Name}: {err.Exception?.Message}");
-                    _logger.LogError("Verification workflow error: {Error}", verifyError);
-                    break;
-            }
-        }
-
-        if (verifyError is not null)
-        {
-            runContext.LastError = verifyError;
-            var escalated = resultIncident with { Status = IncidentStatus.EscalatedHuman };
-            await PersistAndEmitAsync(escalated, ContractValues.SseEventType.IncidentEscalated, verifyError, runContext.Timeline, cancellationToken)
-                .ConfigureAwait(false);
-            return new OrchestratorResult(false, escalated with { Timeline = runContext.Timeline }, runContext.AuditEntries, verifyError);
+            return new OrchestratorResult(false, resultIncident with { Timeline = runContext.Timeline }, runContext.AuditEntries, errMsg);
         }
 
         return new OrchestratorResult(true, resultIncident with { Timeline = runContext.Timeline }, runContext.AuditEntries);
@@ -216,32 +217,26 @@ public sealed class IncidentOrchestrator
             return new OrchestratorResult(false, expired with { Timeline = runContext.Timeline }, runContext.AuditEntries, "Approval request expired.");
         }
 
-        var approvalPort = RequestPort.Create<ApprovalRequest, ApprovalDecision>("Tier2ApprovalGate");
-        var gateExecutor = new StageExecutor<ApprovalDecision, IncidentRecord>("approval-gate", (dec, ct) => ExecuteApprovalGateAsync(incident, dec, runContext, ct));
-        var verifyExecutor = new StageExecutor<IncidentRecord, IncidentRecord>("a2a-verification", async (inc, ct) =>
+        var latestCheckpoint = await _checkpointManager.GetLatestCheckpointAsync(incident.Id, cancellationToken).ConfigureAwait(false);
+        if (latestCheckpoint is null)
         {
-            if (inc.Status != IncidentStatus.Executing || inc.Approval is null)
-            {
-                return inc;
-            }
-            return await ExecuteVerificationAndPostmortemAsync(inc, inc.Approval.Action, runContext, ct).ConfigureAwait(false);
-        });
+            _logger.LogWarning("No workflow checkpoint found for incident {IncidentId}.", incident.Id);
+            return new OrchestratorResult(false, incident, [], "No workflow checkpoint found for incident.");
+        }
 
-        var resumeWorkflow = new WorkflowBuilder(gateExecutor)
-            .AddEdge(gateExecutor, verifyExecutor)
-            .WithOutputFrom(verifyExecutor)
-            .Build();
-
-        _ = approvalPort;
+        var workflow = BuildIncidentWorkflow(runContext);
         IncidentRecord finalIncident = incident;
         await using var run = await InProcessExecution
-            .RunStreamingAsync(resumeWorkflow, decision, CheckpointManager.Default, cancellationToken: cancellationToken)
+            .ResumeStreamingAsync(workflow, latestCheckpoint, _checkpointManager, cancellationToken)
             .ConfigureAwait(false);
 
         await foreach (var evt in run.WatchStreamAsync(cancellationToken).ConfigureAwait(false))
         {
             switch (evt)
             {
+                case RequestInfoEvent reqEvt when string.Equals(reqEvt.Request.PortInfo.PortId, ApprovalPortId, StringComparison.Ordinal):
+                    await run.SendResponseAsync(reqEvt.Request.CreateResponse(decision)).ConfigureAwait(false);
+                    break;
                 case WorkflowOutputEvent output when output.Data is IncidentRecord rec:
                     finalIncident = rec;
                     break;
@@ -260,14 +255,34 @@ public sealed class IncidentOrchestrator
         return new OrchestratorResult(ok, finalIncident with { Timeline = runContext.Timeline }, runContext.AuditEntries, runContext.LastError);
     }
 
-    private Workflow BuildVerificationWorkflow(IncidentRunContext runContext)
+    private Workflow BuildIncidentWorkflow(IncidentRunContext runContext)
     {
-        var verifyExecutor = new StageExecutor<IncidentRecord, IncidentRecord>(
+        var triage = new StageExecutor<IncidentRecord, IncidentRecord>(
+            "a2a-triage",
+            (inc, ct) => ExecuteTriageAsync(inc, runContext, ct));
+        var diagnostics = new StageExecutor<IncidentRecord, IncidentRecord>(
+            "a2a-diagnostics",
+            (inc, ct) => ExecuteDiagnosticsAsync(inc, runContext, ct));
+        var remediation = new RemediationExecutor(
+            "a2a-remediation",
+            (inc, ct) => ExecuteRemediationPlanAsync(inc, runContext, ct));
+        var approvalPort = RequestPort.Create<ApprovalRequest, ApprovalDecision>(ApprovalPortId);
+        var approvalGate = new ApprovalGateExecutor(
+            "approval-gate",
+            (inc, dec, ct) => ExecuteApprovalGateAsync(inc, dec, runContext, ct),
+            () => runContext.Current);
+        var verification = new StageExecutor<IncidentRecord, IncidentRecord>(
             "a2a-verification",
-            (inc, ct) => ExecuteVerificationAndPostmortemAsync(inc, inc.Plan!.Actions[0], runContext, ct));
+            (inc, ct) => ExecuteVerificationAndPostmortemAsync(inc, inc.Approval?.Action ?? inc.Plan!.Actions[0], runContext, ct));
 
-        return new WorkflowBuilder(verifyExecutor)
-            .WithOutputFrom(verifyExecutor)
+        return new WorkflowBuilder(triage)
+            .AddEdge(triage, diagnostics)
+            .AddEdge(diagnostics, remediation)
+            .AddEdge<ApprovalRequest>(remediation, approvalPort, condition: req => req is not null)
+            .AddEdge<IncidentRecord>(remediation, verification, condition: inc => inc is not null)
+            .AddEdge(approvalPort, approvalGate)
+            .AddEdge(approvalGate, verification)
+            .WithOutputFrom(remediation, approvalGate, verification)
             .Build();
     }
 
@@ -444,9 +459,79 @@ public sealed class IncidentOrchestrator
         current = current with { Plan = plan, TokensUsed = tokens };
 
         var remedInterceptor = CreateInterceptor(current.Id, "a2a-remediation", entry => RecordAuditAsync(ctx, entry, ct));
-        var parsedArgs = DeserializeArgsDictionary(action.ArgumentsJson);
-        var outcome = await _mcpGateway.CallToolGuardedAsync(
-            current.Id, "a2a-remediation", action.McpServer, action.ToolName, parsedArgs, remedInterceptor, ct).ConfigureAwait(false);
+        McpToolOutcome outcome;
+        if (category == IncidentCategory.CodeException && string.Equals(action.ToolName, "open_fix_pr", StringComparison.Ordinal))
+        {
+            var readOutcome = await _mcpGateway.CallToolGuardedAsync(
+                current.Id,
+                "a2a-remediation",
+                "mcp-github",
+                "read_repo_file",
+                new Dictionary<string, object?> { ["filePath"] = PromoEvaluatorPath },
+                remedInterceptor,
+                ct).ConfigureAwait(false);
+
+            var sourceContent = TryExtractJsonString(readOutcome.Content, "content");
+            if (string.IsNullOrWhiteSpace(sourceContent))
+            {
+                sourceContent = PromoEvaluatorTemplate;
+            }
+
+            var patchedContent = PatchPromoEvaluator(sourceContent);
+            var headBranch = $"fix/{current.Id.ToLowerInvariant()}-promo-null-guard";
+            var prTitle = $"fix: guard null coupon.Meta in PromoEvaluator ({current.Id})";
+            var prBody = $"Automated draft patch generated by SentinelOps for `{current.Id}`.\n\nGuards against null `coupon.Meta` before reading `DiscountPct` in `{PromoEvaluatorPath}`.";
+            var prArgs = new Dictionary<string, object?>
+            {
+                ["headBranch"] = headBranch,
+                ["title"] = prTitle,
+                ["body"] = prBody,
+                ["filePath"] = PromoEvaluatorPath,
+                ["updatedContent"] = patchedContent,
+                ["baseBranch"] = "main",
+                ["draft"] = true
+            };
+
+            var prArgsJson = JsonSerializer.Serialize(prArgs, SentinelOpsJson.DefaultOptions);
+            action = action with
+            {
+                ArgumentsJson = prArgsJson,
+                PayloadSha256 = PayloadDigest.Compute(action.ToolName, prArgsJson, _options.TargetServiceName, _options.TargetEnvironment)
+            };
+            plan = plan with { Actions = [action] };
+            current = current with { Plan = plan };
+
+            outcome = await _mcpGateway.CallToolGuardedAsync(
+                current.Id, "a2a-remediation", action.McpServer, action.ToolName, prArgs, remedInterceptor, ct).ConfigureAwait(false);
+
+            if (outcome.Succeeded)
+            {
+                var prUrl = TryExtractPullRequestUrl(outcome.Content);
+                if (!string.IsNullOrWhiteSpace(prUrl))
+                {
+                    current = current with { PrUrl = prUrl };
+                }
+            }
+            else
+            {
+                var safeNote = SecretScrubber.Scrub($"open_fix_pr skipped/failed ({outcome.Error ?? "unknown_error"}); continuing to verification.");
+                _logger.LogWarning("open_fix_pr failed for {IncidentId}: {Note}", current.Id, safeNote);
+                await PublishEventAsync(
+                    current.Id,
+                    ContractValues.SseEventType.PolicyAudit,
+                    current.Status,
+                    new { toolName = action.ToolName, mcpServer = action.McpServer, note = safeNote },
+                    current.Alert.TraceCorrelationId,
+                    ctx.Timeline,
+                    ct).ConfigureAwait(false);
+            }
+        }
+        else
+        {
+            var parsedArgs = DeserializeArgsDictionary(action.ArgumentsJson);
+            outcome = await _mcpGateway.CallToolGuardedAsync(
+                current.Id, "a2a-remediation", action.McpServer, action.ToolName, parsedArgs, remedInterceptor, ct).ConfigureAwait(false);
+        }
 
         if (outcome.BlockedForApproval)
         {
@@ -508,7 +593,38 @@ public sealed class IncidentOrchestrator
 
     private async Task<IncidentRecord> ExecuteApprovalGateAsync(IncidentRecord incident, ApprovalDecision decision, IncidentRunContext ctx, CancellationToken ct)
     {
-        var approval = incident.Approval!;
+        var approval = incident.Approval;
+        if (approval is null)
+        {
+            var missing = incident with { Status = IncidentStatus.EscalatedHuman };
+            ctx.LastError = "Checkpointed incident has no approval request.";
+            await PersistAndEmitAsync(missing, ContractValues.SseEventType.IncidentEscalated, ctx.LastError, ctx.Timeline, ct).ConfigureAwait(false);
+            ctx.Current = missing;
+            return missing;
+        }
+
+        if (!PayloadDigest.VerifyConstantTime(approval.PayloadSha256, decision.PayloadSha256))
+        {
+            ctx.LastError = "SHA-256 payload digest mismatch; blocked fail-closed.";
+            var blocked = incident with { Status = IncidentStatus.EscalatedHuman };
+            await PersistAndEmitAsync(blocked, ContractValues.SseEventType.IncidentEscalated, ctx.LastError, ctx.Timeline, ct).ConfigureAwait(false);
+            ctx.Current = blocked;
+            return blocked;
+        }
+
+        if (approval.ExpiresAt <= DateTimeOffset.UtcNow)
+        {
+            ctx.LastError = "Approval request expired.";
+            var expired = incident with
+            {
+                Status = IncidentStatus.EscalatedHuman,
+                Approval = approval with { Status = ApprovalStatus.Expired }
+            };
+            await PersistAndEmitAsync(expired, ContractValues.SseEventType.IncidentEscalated, "Approval expired before decision.", ctx.Timeline, ct).ConfigureAwait(false);
+            ctx.Current = expired;
+            return expired;
+        }
+
         var skillName = incident.Plan?.SkillName ?? "deploy-regression-rollback";
         var updatedApproval = approval with
         {
@@ -817,12 +933,18 @@ public sealed class IncidentOrchestrator
                 break;
 
             case IncidentCategory.CodeException:
-                server = "mcp-runtime-ops";
-                tool = "create_grafana_annotation";
-                argsJson = JsonSerializer.Serialize(new { text = $"Code exception patch tracked for {incidentId} (v2.3.8 PromoEvaluator)" });
-                rollbackTool = "create_grafana_annotation";
-                rollbackArgs = JsonSerializer.Serialize(new { text = $"Superseded annotation for {incidentId}" });
-                blast = "Reversible timeline annotation plus diagnostic tracking (no prod mutation).";
+                server = "mcp-github";
+                tool = "open_fix_pr";
+                argsJson = JsonSerializer.Serialize(new
+                {
+                    headBranch = $"fix/{incidentId.ToLowerInvariant()}-promo-null-guard",
+                    filePath = PromoEvaluatorPath,
+                    baseBranch = "main",
+                    draft = true
+                });
+                rollbackTool = "comment_on_pr";
+                rollbackArgs = JsonSerializer.Serialize(new { pullNumber = 1, commentBody = $"Superseded automated patch PR for {incidentId}" });
+                blast = "Opens a draft fix/* pull request guarding null coupon.Meta in PromoEvaluator.cs (no push to main).";
                 tier = RiskTier.Tier1Reversible;
                 break;
 
@@ -849,6 +971,81 @@ public sealed class IncidentOrchestrator
         IncidentCategory.CodeException => "NullReferenceException in PromoEvaluator.cs:39 introduced in v2.3.8.",
         _ => "DivideByZeroException regression in TaxCalculator.cs:14 introduced in release v2.3.8."
     };
+
+    private static string PatchPromoEvaluator(string source)
+    {
+        const string regressionBlockLf =
+            "        // v2.3.8 regression: dereferences coupon.Meta without null guard (throws on LEGACY_NULL_META).\n" +
+            "        return ApplyDiscount(amountCents, coupon.Meta!.DiscountPct);";
+        const string regressionBlockCrlf =
+            "        // v2.3.8 regression: dereferences coupon.Meta without null guard (throws on LEGACY_NULL_META).\r\n" +
+            "        return ApplyDiscount(amountCents, coupon.Meta!.DiscountPct);";
+        const string fixedBlock =
+            "        if (coupon.Meta is null)\n" +
+            "        {\n" +
+            "            return amountCents;\n" +
+            "        }\n\n" +
+            "        return ApplyDiscount(amountCents, coupon.Meta.DiscountPct);";
+
+        if (source.Contains(regressionBlockCrlf, StringComparison.Ordinal))
+        {
+            return source.Replace(regressionBlockCrlf, fixedBlock.Replace("\n", "\r\n", StringComparison.Ordinal), StringComparison.Ordinal);
+        }
+
+        if (source.Contains(regressionBlockLf, StringComparison.Ordinal))
+        {
+            return source.Replace(regressionBlockLf, fixedBlock, StringComparison.Ordinal);
+        }
+
+        const string regressionCall = "        return ApplyDiscount(amountCents, coupon.Meta!.DiscountPct);";
+        if (source.Contains(regressionCall, StringComparison.Ordinal))
+        {
+            var nl = source.Contains("\r\n", StringComparison.Ordinal) ? "\r\n" : "\n";
+            return source.Replace(regressionCall, fixedBlock.Replace("\n", nl, StringComparison.Ordinal), StringComparison.Ordinal);
+        }
+
+        return source;
+    }
+
+    private static string? TryExtractJsonString(string json, string propertyName)
+    {
+        if (string.IsNullOrWhiteSpace(json)) return null;
+        try
+        {
+            using var doc = JsonDocument.Parse(json);
+            if (doc.RootElement.ValueKind == JsonValueKind.Object &&
+                doc.RootElement.TryGetProperty(propertyName, out var prop) &&
+                prop.ValueKind == JsonValueKind.String)
+            {
+                return prop.GetString();
+            }
+        }
+        catch (JsonException)
+        {
+        }
+        return null;
+    }
+
+    private static string? TryExtractPullRequestUrl(string json)
+    {
+        if (string.IsNullOrWhiteSpace(json)) return null;
+        try
+        {
+            using var doc = JsonDocument.Parse(json);
+            if (doc.RootElement.ValueKind == JsonValueKind.Object &&
+                doc.RootElement.TryGetProperty("pullRequest", out var pr) &&
+                pr.ValueKind == JsonValueKind.Object &&
+                pr.TryGetProperty("url", out var urlProp) &&
+                urlProp.ValueKind == JsonValueKind.String)
+            {
+                return urlProp.GetString();
+            }
+        }
+        catch (JsonException)
+        {
+        }
+        return null;
+    }
 
     private static (double ErrorRatePct, double P95LatencyMs, bool Recovered) ParseHealthMetrics(McpToolOutcome outcome)
     {
@@ -947,5 +1144,79 @@ public sealed class IncidentOrchestrator
             IWorkflowContext context,
             CancellationToken cancellationToken = default) =>
             await handler(message, cancellationToken).ConfigureAwait(false);
+    }
+
+    [SendsMessage(typeof(ApprovalRequest))]
+    [SendsMessage(typeof(IncidentRecord))]
+    [YieldsOutput(typeof(IncidentRecord))]
+    private sealed class RemediationExecutor(
+        string id,
+        Func<IncidentRecord, CancellationToken, Task<IncidentRecord>> handler) : Executor<IncidentRecord>(id)
+    {
+        public override async ValueTask HandleAsync(
+            IncidentRecord message,
+            IWorkflowContext context,
+            CancellationToken cancellationToken = default)
+        {
+            var current = await handler(message, cancellationToken).ConfigureAwait(false);
+            await context.QueueStateUpdateAsync(IncidentStateKey, current, IncidentStateScope, cancellationToken).ConfigureAwait(false);
+
+            if (current.Status == IncidentStatus.AwaitingApproval && current.Approval is not null)
+            {
+                await context.SendMessageAsync(current.Approval, cancellationToken).ConfigureAwait(false);
+            }
+            else if (current.Plan is { Actions.Count: > 0 })
+            {
+                await context.SendMessageAsync(current, cancellationToken).ConfigureAwait(false);
+            }
+            else
+            {
+                var escalated = current with { Status = IncidentStatus.EscalatedHuman };
+                await context.QueueStateUpdateAsync(IncidentStateKey, escalated, IncidentStateScope, cancellationToken).ConfigureAwait(false);
+                await context.YieldOutputAsync(escalated, cancellationToken).ConfigureAwait(false);
+            }
+        }
+    }
+
+    [SendsMessage(typeof(IncidentRecord))]
+    [YieldsOutput(typeof(IncidentRecord))]
+    private sealed class ApprovalGateExecutor(
+        string id,
+        Func<IncidentRecord, ApprovalDecision, CancellationToken, Task<IncidentRecord>> handler,
+        Func<IncidentRecord> fallbackAccessor) : Executor<ApprovalDecision>(id)
+    {
+        private const string SavedIncidentKey = "saved-incident";
+        private IncidentRecord? _savedIncident;
+
+        public override async ValueTask HandleAsync(
+            ApprovalDecision message,
+            IWorkflowContext context,
+            CancellationToken cancellationToken = default)
+        {
+            var incident = await context.ReadStateAsync<IncidentRecord>(IncidentStateKey, IncidentStateScope, cancellationToken).ConfigureAwait(false)
+                ?? _savedIncident
+                ?? fallbackAccessor();
+
+            var result = await handler(incident, message, cancellationToken).ConfigureAwait(false);
+            _savedIncident = result;
+            await context.QueueStateUpdateAsync(IncidentStateKey, result, IncidentStateScope, cancellationToken).ConfigureAwait(false);
+
+            if (result.Status == IncidentStatus.Executing)
+            {
+                await context.SendMessageAsync(result, cancellationToken).ConfigureAwait(false);
+            }
+            else
+            {
+                await context.YieldOutputAsync(result, cancellationToken).ConfigureAwait(false);
+            }
+        }
+
+        protected override ValueTask OnCheckpointingAsync(IWorkflowContext context, CancellationToken cancellationToken = default) =>
+            _savedIncident is null
+                ? default
+                : context.QueueStateUpdateAsync(SavedIncidentKey, _savedIncident, cancellationToken);
+
+        protected override async ValueTask OnCheckpointRestoredAsync(IWorkflowContext context, CancellationToken cancellationToken = default) =>
+            _savedIncident = await context.ReadStateAsync<IncidentRecord>(SavedIncidentKey, cancellationToken).ConfigureAwait(false);
     }
 }

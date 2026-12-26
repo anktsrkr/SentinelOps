@@ -29,6 +29,9 @@ public sealed class WebHostOptions
     public string? KeyId { get; }
     public string OutboundIssuer { get; }
     public string AgentsAudience { get; }
+    public string CheckoutAudience { get; }
+    public int FaultTrafficCount { get; }
+    public bool DemoFaultInjectionEnabled { get; }
 
     public TimeSpan HttpTimeout { get; }
 
@@ -78,6 +81,9 @@ public sealed class WebHostOptions
         KeyId = NullIfWhiteSpace(configuration["SENTINELOPS_JWT_KEY_ID"]);
         OutboundIssuer = NullIfWhiteSpace(configuration["WEB_JWT_ISSUER"]) ?? "sentinelops-web";
         AgentsAudience = NullIfWhiteSpace(configuration["AGENTS_JWT_AUDIENCE"]) ?? "sentinelops-agents";
+        CheckoutAudience = NullIfWhiteSpace(configuration["CHECKOUT_JWT_AUDIENCE"]) ?? "sentinelops-checkout";
+        FaultTrafficCount = Math.Clamp(configuration.GetValue("DEMO_FAULT_TRAFFIC_COUNT", 8), 0, 30);
+        DemoFaultInjectionEnabled = configuration.GetValue("DEMO_FAULT_INJECTION_ENABLED", true);
 
         HttpTimeout = TimeSpan.FromSeconds(Math.Clamp(configuration.GetValue("WEB_HTTP_TIMEOUT_SECONDS", 45), 5, 120));
     }

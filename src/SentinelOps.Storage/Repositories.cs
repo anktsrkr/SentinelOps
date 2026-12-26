@@ -513,4 +513,88 @@ public sealed class PostgresCheckpointStore(PostgresConnectionFactory connection
             reader.GetString(4),
             reader.GetFieldValue<DateTimeOffset>(5));
     }
+
+    public async Task<WorkflowCheckpoint?> GetByIdAsync(
+        string workflowId,
+        string checkpointId,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(workflowId);
+        ArgumentException.ThrowIfNullOrWhiteSpace(checkpointId);
+
+        const string sql = """
+            SELECT workflow_id, checkpoint_id, parent_checkpoint_id, stage, state_json::text, created_at
+            FROM workflow_checkpoints
+            WHERE workflow_id = @workflow_id
+              AND checkpoint_id = @checkpoint_id;
+            """;
+
+        await using var conn = await connectionFactory.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        await using var cmd = new NpgsqlCommand(sql, conn);
+        cmd.Parameters.AddWithValue("workflow_id", workflowId);
+        cmd.Parameters.AddWithValue("checkpoint_id", checkpointId);
+        await using var reader = await cmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        {
+            return null;
+        }
+
+        return new WorkflowCheckpoint(
+            reader.GetString(0),
+            reader.GetString(1),
+            reader.IsDBNull(2) ? null : reader.GetString(2),
+            reader.GetString(3),
+            reader.GetString(4),
+            reader.GetFieldValue<DateTimeOffset>(5));
+    }
+
+    /// <summary>
+    /// Lists checkpoints for a workflow in commit order (oldest first, newest last) as required by
+    /// <c>Microsoft.Agents.AI.Workflows.Checkpointing.JsonCheckpointStore.RetrieveIndexAsync</c>.
+    /// </summary>
+    public async Task<IReadOnlyList<WorkflowCheckpoint>> ListByWorkflowAsync(
+        string workflowId,
+        string? parentCheckpointId = null,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(workflowId);
+
+        var sql = parentCheckpointId is null
+            ? """
+              SELECT workflow_id, checkpoint_id, parent_checkpoint_id, stage, state_json::text, created_at
+              FROM workflow_checkpoints
+              WHERE workflow_id = @workflow_id
+              ORDER BY created_at ASC, checkpoint_id ASC;
+              """
+            : """
+              SELECT workflow_id, checkpoint_id, parent_checkpoint_id, stage, state_json::text, created_at
+              FROM workflow_checkpoints
+              WHERE workflow_id = @workflow_id
+                AND parent_checkpoint_id = @parent_checkpoint_id
+              ORDER BY created_at ASC, checkpoint_id ASC;
+              """;
+
+        var results = new List<WorkflowCheckpoint>();
+        await using var conn = await connectionFactory.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        await using var cmd = new NpgsqlCommand(sql, conn);
+        cmd.Parameters.AddWithValue("workflow_id", workflowId);
+        if (parentCheckpointId is not null)
+        {
+            cmd.Parameters.AddWithValue("parent_checkpoint_id", parentCheckpointId);
+        }
+
+        await using var reader = await cmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        {
+            results.Add(new WorkflowCheckpoint(
+                reader.GetString(0),
+                reader.GetString(1),
+                reader.IsDBNull(2) ? null : reader.GetString(2),
+                reader.GetString(3),
+                reader.GetString(4),
+                reader.GetFieldValue<DateTimeOffset>(5)));
+        }
+
+        return results;
+    }
 }

@@ -7,8 +7,11 @@ namespace SentinelOps.Host.Checkout;
 
 public sealed class CheckoutOpsAuthOptions
 {
+    private const string DefaultIssuers = "sentinelops-mcp,sentinelops-web";
+
     public Es256KeyRing? TrustedKeyRing { get; }
     public ServiceJwtValidationOptions? JwtValidation { get; }
+    public IReadOnlyList<ServiceJwtValidationOptions> JwtValidationOptionsList { get; } = [];
     public byte[]? OpsKeyHash { get; }
 
     public bool IsConfigured => TrustedKeyRing is not null || OpsKeyHash is not null;
@@ -21,11 +24,26 @@ public sealed class CheckoutOpsAuthOptions
         if (!string.IsNullOrWhiteSpace(jwksJson))
         {
             TrustedKeyRing = Es256KeyRing.FromPinnedJwks(jwksJson);
-            var issuer = configuration["CHECKOUT_JWT_ISSUER"];
+            var rawIssuers = configuration["CHECKOUT_JWT_ISSUER"];
+            var effectiveIssuers = string.IsNullOrWhiteSpace(rawIssuers) ? DefaultIssuers : rawIssuers;
             var audience = configuration["CHECKOUT_JWT_AUDIENCE"];
-            JwtValidation = new ServiceJwtValidationOptions(
-                ExpectedIssuer: string.IsNullOrWhiteSpace(issuer) ? "sentinelops-mcp" : issuer.Trim(),
-                ExpectedAudience: string.IsNullOrWhiteSpace(audience) ? CheckoutReleases.ServiceName : audience.Trim());
+            var expectedAudience = string.IsNullOrWhiteSpace(audience) ? CheckoutReleases.ServiceName : audience.Trim();
+
+            var issuers = effectiveIssuers
+                .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                .Distinct(StringComparer.Ordinal)
+                .ToArray();
+            if (issuers.Length == 0)
+            {
+                issuers = DefaultIssuers.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+            }
+
+            JwtValidationOptionsList = issuers
+                .Select(issuer => new ServiceJwtValidationOptions(
+                    ExpectedIssuer: issuer,
+                    ExpectedAudience: expectedAudience))
+                .ToArray();
+            JwtValidation = JwtValidationOptionsList[0];
         }
 
         var opsKey = configuration["CHECKOUT_OPS_KEY"];
@@ -84,18 +102,24 @@ public sealed class CheckoutOpsAuthMiddleware(RequestDelegate next, CheckoutOpsA
         }
 
         var looksLikeJwt = token.Count(c => c == '.') == 2;
-        if (options.TrustedKeyRing is not null && options.JwtValidation is not null && (looksLikeJwt || options.OpsKeyHash is null))
+        if (options.TrustedKeyRing is not null && options.JwtValidationOptionsList.Count > 0 && (looksLikeJwt || options.OpsKeyHash is null))
         {
-            var result = Es256ServiceJwt.ValidateToken(token, options.TrustedKeyRing, options.JwtValidation);
-            if (!result.Succeeded || result.Principal is null)
+            string? lastFailure = null;
+            foreach (var validationOptions in options.JwtValidationOptionsList)
             {
-                context.Response.StatusCode = StatusCodes.Status401Unauthorized;
-                await context.Response.WriteAsJsonAsync(new { error = result.FailureReason ?? "Invalid ES256 service JWT." }).ConfigureAwait(false);
-                return;
+                var result = Es256ServiceJwt.ValidateToken(token, options.TrustedKeyRing, validationOptions);
+                if (result.Succeeded && result.Principal is not null)
+                {
+                    context.User = result.Principal;
+                    await next(context).ConfigureAwait(false);
+                    return;
+                }
+
+                lastFailure = result.FailureReason ?? lastFailure;
             }
 
-            context.User = result.Principal;
-            await next(context).ConfigureAwait(false);
+            context.Response.StatusCode = StatusCodes.Status401Unauthorized;
+            await context.Response.WriteAsJsonAsync(new { error = lastFailure ?? "Invalid ES256 service JWT." }).ConfigureAwait(false);
             return;
         }
 

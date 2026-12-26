@@ -427,6 +427,55 @@ public sealed class CheckoutHostTests
     }
 
     [Fact]
+    public async Task Ops_Endpoints_Accept_Mcp_And_Web_Issuers_And_Reject_Unknown_Issuer()
+    {
+        var (kid, privatePem, jwksJson) = Es256KeyRing.GenerateKeyPairMaterial("checkout-multi-iss-kid");
+        using var signer = Es256KeyRing.FromPemAndJwks(kid, privatePem, jwksJson);
+
+        // Omit CHECKOUT_JWT_ISSUER to verify default "sentinelops-mcp,sentinelops-web".
+        var (app, client, _, _) = await StartHostAsync(new Dictionary<string, string?>
+        {
+            ["SENTINELOPS_JWKS_JSON"] = jwksJson
+        });
+        try
+        {
+            var mcpToken = Es256ServiceJwt.IssueToken(
+                signer,
+                issuer: "sentinelops-mcp",
+                audience: CheckoutReleases.ServiceName,
+                subject: "svc:sentinelops-mcp",
+                lifetime: TimeSpan.FromMinutes(5));
+
+            var webToken = Es256ServiceJwt.IssueToken(
+                signer,
+                issuer: "sentinelops-web",
+                audience: CheckoutReleases.ServiceName,
+                subject: "svc:sentinelops-web",
+                lifetime: TimeSpan.FromMinutes(5));
+
+            var evilToken = Es256ServiceJwt.IssueToken(
+                signer,
+                issuer: "evil-svc",
+                audience: CheckoutReleases.ServiceName,
+                subject: "svc:evil",
+                lifetime: TimeSpan.FromMinutes(5));
+
+            SetBearer(client, mcpToken);
+            Assert.Equal(HttpStatusCode.OK, (await client.PostAsJsonAsync("/ops/pool/recycle", new PoolRecycleRequest("svc:sentinelops-mcp", "mcp issuer"))).StatusCode);
+
+            SetBearer(client, webToken);
+            Assert.Equal(HttpStatusCode.OK, (await client.PostAsJsonAsync("/ops/pool/recycle", new PoolRecycleRequest("svc:sentinelops-web", "web issuer"))).StatusCode);
+
+            SetBearer(client, evilToken);
+            Assert.Equal(HttpStatusCode.Unauthorized, (await client.PostAsJsonAsync("/ops/pool/recycle", new PoolRecycleRequest("svc:evil", "blocked"))).StatusCode);
+        }
+        finally
+        {
+            await StopHostAsync(app, client);
+        }
+    }
+
+    [Fact]
     public async Task Deploy_V238_Activates_BadRelease_And_Triggers_DivideByZero()
     {
         var (app, client, _, _) = await StartHostAsync(new Dictionary<string, string?>

@@ -2,11 +2,13 @@ using System.Net;
 using System.Net.Http.Headers;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json;
 using System.Text.Json.Nodes;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging.Abstractions;
+using SentinelOps.A2A.Hosting;
 using SentinelOps.Contracts;
 using SentinelOps.Host.Web;
 using SentinelOps.Policy;
@@ -53,7 +55,8 @@ public sealed class WebHostIntegrationTests
             ["CLERK_SECRET_KEY"] = "sk_test_dummy",
             ["CLERK_ISSUER"] = "https://heroic-glider-7883.clerk.accounts.dev",
             ["CLERK_JWKS_JSON"] = jwks,
-            ["CLERK_OPERATOR_USER_IDS"] = "user_operator_1"
+            ["CLERK_OPERATOR_USER_IDS"] = "user_operator_1",
+            ["DEMO_FAULT_INJECTION_ENABLED"] = "false"
         });
         builder.AddWebHostServices();
         await using var app = builder.Build();
@@ -89,7 +92,7 @@ public sealed class WebHostIntegrationTests
         using var expiredResp = await client.SendAsync(expiredReq);
         Assert.Equal(HttpStatusCode.Unauthorized, expiredResp.StatusCode);
 
-        // Authorized operator -> 200
+        // Authorized operator -> 202 Accepted (background dispatch)
         var validToken = IssueRs256Jwt(rsa, "clerk-kid-1", "https://heroic-glider-7883.clerk.accounts.dev", "user_operator_1", DateTimeOffset.UtcNow.AddMinutes(5));
         using var okReq = new HttpRequestMessage(HttpMethod.Post, "/api/demo/trigger")
         {
@@ -97,7 +100,7 @@ public sealed class WebHostIntegrationTests
         };
         okReq.Headers.Authorization = new AuthenticationHeaderValue("Bearer", validToken);
         using var okResp = await client.SendAsync(okReq);
-        Assert.Equal(HttpStatusCode.OK, okResp.StatusCode);
+        Assert.Equal(HttpStatusCode.Accepted, okResp.StatusCode);
 
         await app.StopAsync();
     }
@@ -160,6 +163,113 @@ public sealed class WebHostIntegrationTests
         var (replayOk, _, replayCode) = await state.TryRecordApprovalDecisionAsync(okDecision);
         Assert.False(replayOk);
         Assert.Equal(409, replayCode);
+    }
+
+    [Fact]
+    public async Task CheckoutFaultClientMintsValidEs256JwtAndSendsTrafficBurst()
+    {
+        var (kid, privatePem, jwksJson) = Es256KeyRing.GenerateKeyPairMaterial("web-fault-test-kid");
+        using var verifyRing = Es256KeyRing.FromPinnedJwks(jwksJson);
+
+        var config = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["CHECKOUT_BASE_URL"] = "https://checkout.test",
+                ["SENTINELOPS_JWT_KEY_ID"] = kid,
+                ["SENTINELOPS_JWT_PRIVATE_KEY_PEM"] = privatePem,
+                ["SENTINELOPS_JWKS_JSON"] = jwksJson,
+                ["WEB_JWT_ISSUER"] = "sentinelops-web",
+                ["CHECKOUT_JWT_AUDIENCE"] = "sentinelops-checkout",
+                ["DEMO_FAULT_TRAFFIC_COUNT"] = "4",
+                ["DEMO_FAULT_INJECTION_ENABLED"] = "true"
+            })
+            .Build();
+
+        var options = new WebHostOptions(config);
+        var recorded = new List<(string Method, string Path, string? AuthHeader, string Body)>();
+        var submitCount = 0;
+
+        using var handler = new StubHttpMessageHandler(async req =>
+        {
+            var body = req.Content is null ? string.Empty : await req.Content.ReadAsStringAsync();
+            var path = req.RequestUri?.AbsolutePath ?? string.Empty;
+            recorded.Add((req.Method.Method, path, req.Headers.Authorization?.ToString(), body));
+
+            if (path == "/ops/faults/inject")
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("{\"faultMode\":\"bad-deploy\",\"enabled\":true}", Encoding.UTF8, "application/json")
+                };
+            }
+
+            if (path == "/api/checkout/submit")
+            {
+                submitCount++;
+                var status = submitCount % 2 == 0 ? HttpStatusCode.InternalServerError : HttpStatusCode.OK;
+                return new HttpResponseMessage(status)
+                {
+                    Content = new StringContent("{}", Encoding.UTF8, "application/json")
+                };
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        });
+
+        using var client = new CheckoutFaultClient(
+            new StubHttpClientFactory(handler),
+            options,
+            NullLogger<CheckoutFaultClient>.Instance);
+
+        var result = await client.InjectAndGenerateTrafficAsync("bad-deploy");
+
+        Assert.True(result.Attempted);
+        Assert.True(result.InjectSucceeded);
+        Assert.Equal(4, result.TrafficSent);
+        Assert.Equal(2, result.ErrorResponses);
+        Assert.Equal(5, recorded.Count);
+
+        var injectCall = recorded[0];
+        Assert.Equal("POST", injectCall.Method);
+        Assert.Equal("/ops/faults/inject", injectCall.Path);
+        Assert.NotNull(injectCall.AuthHeader);
+        Assert.StartsWith("Bearer ", injectCall.AuthHeader, StringComparison.Ordinal);
+
+        var token = injectCall.AuthHeader["Bearer ".Length..];
+        var validation = Es256ServiceJwt.ValidateToken(
+            token,
+            verifyRing,
+            new ServiceJwtValidationOptions("sentinelops-web", "sentinelops-checkout"));
+        Assert.True(validation.Succeeded, validation.FailureReason);
+        Assert.Equal("svc:sentinelops-web", validation.Principal?.FindFirst("sub")?.Value);
+        Assert.Equal("sentinelops-web", validation.Principal?.FindFirst("iss")?.Value);
+        Assert.Equal("sentinelops-checkout", validation.Principal?.FindFirst("aud")?.Value);
+
+        using var injectDoc = JsonDocument.Parse(injectCall.Body);
+        Assert.Equal("bad-deploy", injectDoc.RootElement.GetProperty("faultMode").GetString());
+        Assert.True(injectDoc.RootElement.GetProperty("enabled").GetBoolean());
+
+        for (var i = 1; i <= 4; i++)
+        {
+            var submitCall = recorded[i];
+            Assert.Equal("POST", submitCall.Method);
+            Assert.Equal("/api/checkout/submit", submitCall.Path);
+            using var submitDoc = JsonDocument.Parse(submitCall.Body);
+            Assert.Equal(i % 2 == 0, submitDoc.RootElement.GetProperty("taxExempt").GetBoolean());
+            Assert.Equal(2500 + (i * 100), submitDoc.RootElement.GetProperty("amountCents").GetInt32());
+            Assert.Equal("EUR", submitDoc.RootElement.GetProperty("currency").GetString());
+        }
+    }
+
+    private sealed class StubHttpClientFactory(HttpMessageHandler handler) : IHttpClientFactory
+    {
+        public HttpClient CreateClient(string name) => new(handler, disposeHandler: false);
+    }
+
+    private sealed class StubHttpMessageHandler(Func<HttpRequestMessage, Task<HttpResponseMessage>> responder) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>
+            responder(request);
     }
 
     private static string IssueRs256Jwt(RSA rsa, string kid, string iss, string sub, DateTimeOffset exp)
