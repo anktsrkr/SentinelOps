@@ -324,7 +324,7 @@ jobs:
             bye
           "
 
-          sleep 3
+          sleep 10
 
           # Step 2: mirror publish directory (excluding app_offline.htm so it stays up during copy)
           LFTP_PASSWORD="$FTP_PASSWORD" lftp -c "
