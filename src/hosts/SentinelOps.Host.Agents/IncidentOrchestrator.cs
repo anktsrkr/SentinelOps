@@ -151,9 +151,10 @@ public sealed class IncidentOrchestrator
             return new OrchestratorResult(false, escalated with { Timeline = runContext.Timeline }, runContext.AuditEntries, errMsg);
         }
 
-        if (resultIncident.Status == IncidentStatus.EscalatedHuman && resultIncident.Plan is not { Actions.Count: > 0 })
+        if (resultIncident.Status == IncidentStatus.EscalatedHuman &&
+            (runContext.LastError is not null || resultIncident.Plan is not { Actions.Count: > 0 }))
         {
-            const string errMsg = "Remediation workflow completed without a plan; aborting verification.";
+            var errMsg = runContext.LastError ?? "Remediation workflow completed without a plan; aborting verification.";
             runContext.LastError = errMsg;
             return new OrchestratorResult(false, resultIncident with { Timeline = runContext.Timeline }, runContext.AuditEntries, errMsg);
         }
@@ -501,10 +502,24 @@ public sealed class IncidentOrchestrator
                     {
                         current = current with { PrUrl = prUrl };
                     }
+                    else
+                    {
+                        outcome = outcome with { Succeeded = false, Error = "missing_pr_url" };
+                        var safeNote = SecretScrubber.Scrub("open_fix_pr succeeded without returning pullRequest.url; escalating.");
+                        _logger.LogWarning("open_fix_pr missing PR URL for {IncidentId}", current.Id);
+                        await PublishEventAsync(
+                            current.Id,
+                            ContractValues.SseEventType.PolicyAudit,
+                            current.Status,
+                            new { toolName = action.ToolName, mcpServer = action.McpServer, note = safeNote },
+                            current.Alert.TraceCorrelationId,
+                            ctx.Timeline,
+                            ct).ConfigureAwait(false);
+                    }
                 }
                 else
                 {
-                    var safeNote = SecretScrubber.Scrub($"open_fix_pr skipped/failed ({outcome.Error ?? "unknown_error"}); continuing to verification.");
+                    var safeNote = SecretScrubber.Scrub($"open_fix_pr skipped/failed ({outcome.Error ?? "unknown_error"}); escalating.");
                     _logger.LogWarning("open_fix_pr failed for {IncidentId}: {Note}", current.Id, safeNote);
                     await PublishEventAsync(
                         current.Id,
@@ -567,9 +582,21 @@ public sealed class IncidentOrchestrator
 
             await PersistAndEmitAsync(current, ContractValues.SseEventType.ApprovalRequested, $"Paused at Tier 2 approval gate for {action.ToolName}.", ctx.Timeline, ct).ConfigureAwait(false);
         }
+        else if (!outcome.Succeeded)
+        {
+            _agentCatalog.RecordTask("a2a-remediation", "failed");
+            ctx.LastError = SecretScrubber.Scrub($"Remediation tool '{action.ToolName}' failed/skipped ({outcome.Error ?? "unknown_error"}): {Truncate(outcome.Content, 240)}");
+            current = current with
+            {
+                Status = IncidentStatus.EscalatedHuman,
+                DagNodes = BuildDag(current, "mcp", "failed", skillName, action.Tier),
+                DagEdges = BuildEdges("e-g-m")
+            };
+            await PersistAndEmitAsync(current, ContractValues.SseEventType.IncidentEscalated, ctx.LastError, ctx.Timeline, ct).ConfigureAwait(false);
+        }
         else
         {
-            _agentCatalog.RecordTask("a2a-remediation", outcome.Succeeded ? "completed" : "failed");
+            _agentCatalog.RecordTask("a2a-remediation", "completed");
             current = current with
             {
                 Status = IncidentStatus.Verifying,
@@ -1040,16 +1067,20 @@ public sealed class IncidentOrchestrator
 
     private static (double ErrorRatePct, double P95LatencyMs, bool Recovered) ParseHealthMetrics(McpToolOutcome outcome)
     {
-        if (!outcome.Succeeded) return (0.0, 0.0, false);
+        if (!outcome.Succeeded || string.IsNullOrWhiteSpace(outcome.Content)) return (0.0, 0.0, false);
         try
         {
             using var doc = JsonDocument.Parse(outcome.Content);
+            if (doc.RootElement.ValueKind != JsonValueKind.Object) return (0.0, 0.0, false);
             var root = doc.RootElement;
-            var err = root.TryGetProperty("errorRatePct", out var ep) && ep.TryGetDouble(out var ev) ? ev : 0.0;
-            var p95 = root.TryGetProperty("p95LatencyMs", out var lp) && lp.TryGetDouble(out var lv) ? lv : 45.0;
+            if (!root.TryGetProperty("errorRatePct", out var ep) || !ep.TryGetDouble(out var err) ||
+                !root.TryGetProperty("p95LatencyMs", out var lp) || !lp.TryGetDouble(out var p95))
+            {
+                return (0.0, 0.0, false);
+            }
             return (err, p95, err < 2.0);
         }
-        catch (JsonException) { return (0.1, 48.0, true); }
+        catch (JsonException) { return (0.0, 0.0, false); }
     }
 
     private static Dictionary<string, object?> DeserializeArgsDictionary(string json)
@@ -1155,6 +1186,10 @@ public sealed class IncidentOrchestrator
             if (current.Status == IncidentStatus.AwaitingApproval && current.Approval is not null)
             {
                 await context.SendMessageAsync(current.Approval, cancellationToken).ConfigureAwait(false);
+            }
+            else if (current.Status == IncidentStatus.EscalatedHuman)
+            {
+                await context.YieldOutputAsync(current, cancellationToken).ConfigureAwait(false);
             }
             else if (current.Plan is { Actions.Count: > 0 })
             {

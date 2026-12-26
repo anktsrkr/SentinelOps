@@ -9,6 +9,7 @@ using Microsoft.Extensions.AI;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
+using ModelContextProtocol.Protocol;
 using SentinelOps.A2A.Hosting;
 using SentinelOps.Contracts;
 using SentinelOps.Host.Agents;
@@ -109,6 +110,8 @@ public sealed class AgentsOrchestratorTests
         public List<string> CalledTools { get; } = [];
         public Dictionary<string, JsonElement> CapturedArgs { get; } = new(StringComparer.Ordinal);
         public bool ReturnHealthy { get; set; } = true;
+        public bool FailReadRepoFile { get; set; }
+        public bool ReturnMalformedHealth { get; set; }
 
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
@@ -159,13 +162,17 @@ public sealed class AgentsOrchestratorTests
 
                 var textPayload = toolName switch
                 {
-                    "get_service_health" => JsonSerializer.Serialize(new
-                    {
-                        errorRatePct = ReturnHealthy ? 0.05 : 18.5,
-                        p95LatencyMs = ReturnHealthy ? 42.0 : 1900.0
-                    }),
+                    "get_service_health" => ReturnMalformedHealth
+                        ? JsonSerializer.Serialize(new { status = "unknown" })
+                        : JsonSerializer.Serialize(new
+                        {
+                            errorRatePct = ReturnHealthy ? 0.05 : 18.5,
+                            p95LatencyMs = ReturnHealthy ? 42.0 : 1900.0
+                        }),
                     "rollback_release" => JsonSerializer.Serialize(new { status = "rolled_back", releaseVersion = "v2.3.7" }),
-                    "read_repo_file" => JsonSerializer.Serialize(new
+                    "read_repo_file" => FailReadRepoFile
+                        ? JsonSerializer.Serialize(new { error = "not_found" })
+                        : JsonSerializer.Serialize(new
                     {
                         repo = "anktsrkr/sentinelops-checkout-demo",
                         path = "src/CheckoutDemo/Promo/PromoEvaluator.cs",
@@ -216,7 +223,7 @@ public sealed class AgentsOrchestratorTests
                         {
                             new JsonObject { ["type"] = "text", ["text"] = textPayload }
                         },
-                        ["isError"] = false
+                        ["isError"] = toolName == "read_repo_file" && FailReadRepoFile
                     }
                 };
                 return JsonResponse(callResp.ToJsonString());
@@ -603,6 +610,189 @@ public sealed class AgentsOrchestratorTests
         var plainErr = false;
         Assert.Equal(inner, McpToolGateway.UnwrapToolResultEnvelope(inner, ref plainErr));
         Assert.False(plainErr);
+
+        // Polymorphic Microsoft.Extensions.AI TextContent envelope returned by TaskAwareMcpClientAIFunction
+        var textContentEnvelope = JsonSerializer.Serialize(new JsonObject
+        {
+            ["$type"] = "text",
+            ["text"] = inner
+        });
+        var tcErr = false;
+        Assert.Equal(inner, McpToolGateway.UnwrapToolResultEnvelope(textContentEnvelope, ref tcErr));
+        Assert.False(tcErr);
+
+        // Polymorphic AIContent[] array envelope
+        var aiArrayEnvelope = JsonSerializer.Serialize(new JsonArray
+        {
+            new JsonObject { ["$type"] = "text", ["text"] = inner }
+        });
+        var arrErr = false;
+        Assert.Equal(inner, McpToolGateway.UnwrapToolResultEnvelope(aiArrayEnvelope, ref arrErr));
+        Assert.False(arrErr);
+
+        // Nested TextContent wrapping an error CallToolResult
+        var nestedErrEnvelope = JsonSerializer.Serialize(new JsonObject
+        {
+            ["$type"] = "text",
+            ["text"] = errEnvelope
+        });
+        var nestedErr = false;
+        Assert.Equal("{\"error\":\"boom\"}", McpToolGateway.UnwrapToolResultEnvelope(nestedErrEnvelope, ref nestedErr));
+        Assert.True(nestedErr);
+
+        // Ordinary JSON array stays intact
+        var plainArray = "[{\"id\":1}]";
+        var plainArrErr = false;
+        Assert.Equal(plainArray, McpToolGateway.UnwrapToolResultEnvelope(plainArray, ref plainArrErr));
+        Assert.False(plainArrErr);
+    }
+
+    [Fact]
+    public void ExtractToolResultTextHandlesAgentFrameworkMcpReturnShapes()
+    {
+        var inner = "{\"source\":\"prometheus\",\"statusCode\":200}";
+
+        var isErr = false;
+        Assert.Equal(inner, McpToolGateway.ExtractToolResultText(new TextContent(inner), ref isErr));
+        Assert.False(isErr);
+
+        AIContent[] contents = [new TextContent("line1"), new TextContent("line2")];
+        Assert.Equal("line1\nline2", McpToolGateway.ExtractToolResultText(contents, ref isErr));
+        Assert.False(isErr);
+
+        var ctr = new CallToolResult
+        {
+            IsError = true,
+            Content = [new TextContentBlock { Text = "{\"error\":\"boom\"}" }]
+        };
+        Assert.Equal("{\"error\":\"boom\"}", McpToolGateway.ExtractToolResultText(ctr, ref isErr));
+        Assert.True(isErr);
+
+        var je = JsonSerializer.SerializeToElement(new { ok = true });
+        var jeErr = false;
+        Assert.Equal(je.GetRawText(), McpToolGateway.ExtractToolResultText(je, ref jeErr));
+        Assert.False(jeErr);
+    }
+
+    [Fact]
+    public async Task CodeBugFlowEscalatesWhenReadRepoFileFailsAndDoesNotClaimResolved()
+    {
+        var (kid, pem, jwks) = Es256KeyRing.GenerateKeyPairMaterial("agents-test-skip");
+        var config = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["SENTINELOPS_JWKS_JSON"] = jwks,
+                ["SENTINELOPS_JWT_PRIVATE_KEY_PEM"] = pem,
+                ["SENTINELOPS_JWT_KEY_ID"] = kid,
+                ["MCP_BASE_URL"] = "https://mcp.stub.local",
+                ["SOAK_WINDOW_SECONDS"] = "0"
+            })
+            .Build();
+
+        var options = new AgentsHostOptions(config);
+        var authState = new AgentsAuthState(options);
+        var stubMcp = new StubMcpHttpHandler { FailReadRepoFile = true };
+        var gateway = new McpToolGateway(new StubHttpClientFactory(stubMcp), options, authState, NullLogger<McpToolGateway>.Instance);
+        var catalog = new AgentCardCatalog(options, authState);
+        var orchestrator = new IncidentOrchestrator(
+            options,
+            gateway,
+            catalog,
+            new InProcessIncidentEventBus(),
+            NullLogger<IncidentOrchestrator>.Instance,
+            chatClient: new FakeChatClient(_ => "RCA summary"),
+            checkpointManager: CheckpointManager.CreateJson(new TestJsonCheckpointStore(), PostgresJsonCheckpointStore.CreateJsonOptions()));
+
+        var now = DateTimeOffset.UtcNow;
+        var initial = new IncidentRecord(
+            Id: "INC-BUG-SKIP",
+            Title: "NullReferenceException in PromoEvaluator on LEGACY_NULL_META",
+            Status: IncidentStatus.AlertReceived,
+            Category: IncidentCategory.Unknown,
+            Severity: ContractValues.Severity.Warning,
+            ServiceName: "sentinelops-checkout",
+            StartedAt: now,
+            TokensUsed: 0,
+            TokenBudget: 12000,
+            Alert: new AlertEnvelope(
+                "fp-code-bug-skip",
+                "sentinelops-checkout",
+                ContractValues.Severity.Warning,
+                "NullReferenceException in PromoEvaluator.cs:39",
+                now,
+                "trace-bug-skip",
+                new Dictionary<string, string> { ["scenario"] = "code-bug" }),
+            DagNodes: [],
+            DagEdges: [],
+            Timeline: [],
+            ScenarioId: "code-bug");
+
+        var result = await orchestrator.RunAlertAsync(initial);
+        Assert.False(result.Accepted);
+        Assert.Equal(IncidentStatus.EscalatedHuman, result.Incident.Status);
+        Assert.Null(result.Incident.PrUrl);
+        Assert.Contains("read_repo_file", stubMcp.CalledTools);
+        Assert.DoesNotContain("open_fix_pr", stubMcp.CalledTools);
+        Assert.DoesNotContain("get_service_health", stubMcp.CalledTools);
+    }
+
+    [Fact]
+    public async Task CodeBugFlowEscalatesWhenHealthPayloadMissingMetrics()
+    {
+        var (kid, pem, jwks) = Es256KeyRing.GenerateKeyPairMaterial("agents-test-health");
+        var config = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["SENTINELOPS_JWKS_JSON"] = jwks,
+                ["SENTINELOPS_JWT_PRIVATE_KEY_PEM"] = pem,
+                ["SENTINELOPS_JWT_KEY_ID"] = kid,
+                ["MCP_BASE_URL"] = "https://mcp.stub.local",
+                ["SOAK_WINDOW_SECONDS"] = "0"
+            })
+            .Build();
+
+        var options = new AgentsHostOptions(config);
+        var authState = new AgentsAuthState(options);
+        var stubMcp = new StubMcpHttpHandler { ReturnMalformedHealth = true };
+        var gateway = new McpToolGateway(new StubHttpClientFactory(stubMcp), options, authState, NullLogger<McpToolGateway>.Instance);
+        var catalog = new AgentCardCatalog(options, authState);
+        var orchestrator = new IncidentOrchestrator(
+            options,
+            gateway,
+            catalog,
+            new InProcessIncidentEventBus(),
+            NullLogger<IncidentOrchestrator>.Instance,
+            chatClient: new FakeChatClient(_ => "RCA summary"),
+            checkpointManager: CheckpointManager.CreateJson(new TestJsonCheckpointStore(), PostgresJsonCheckpointStore.CreateJsonOptions()));
+
+        var now = DateTimeOffset.UtcNow;
+        var initial = new IncidentRecord(
+            Id: "INC-BUG-HEALTH",
+            Title: "NullReferenceException in PromoEvaluator on LEGACY_NULL_META",
+            Status: IncidentStatus.AlertReceived,
+            Category: IncidentCategory.Unknown,
+            Severity: ContractValues.Severity.Warning,
+            ServiceName: "sentinelops-checkout",
+            StartedAt: now,
+            TokensUsed: 0,
+            TokenBudget: 12000,
+            Alert: new AlertEnvelope(
+                "fp-code-bug-health",
+                "sentinelops-checkout",
+                ContractValues.Severity.Warning,
+                "NullReferenceException in PromoEvaluator.cs:39",
+                now,
+                "trace-bug-health",
+                new Dictionary<string, string> { ["scenario"] = "code-bug" }),
+            DagNodes: [],
+            DagEdges: [],
+            Timeline: [],
+            ScenarioId: "code-bug");
+
+        var result = await orchestrator.RunAlertAsync(initial);
+        Assert.Equal(IncidentStatus.EscalatedHuman, result.Incident.Status);
+        Assert.NotNull(result.Incident.Verification);
+        Assert.False(result.Incident.Verification!.SloRecovered);
     }
 
     private sealed class CallbackHttpHandler(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> fn) : HttpMessageHandler

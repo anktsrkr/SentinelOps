@@ -5,6 +5,7 @@ using AgentHooks;
 using Microsoft.Agents.AI.Mcp;
 using Microsoft.Extensions.AI;
 using ModelContextProtocol.Client;
+using ModelContextProtocol.Protocol;
 using SentinelOps.Contracts;
 using SentinelOps.Policy;
 
@@ -191,13 +192,7 @@ public sealed class McpToolGateway
                 var fnArgs = new Dictionary<string, object?>(arguments, StringComparer.Ordinal);
                 var fnResult = await fn.InvokeAsync(new AIFunctionArguments(fnArgs), cancellationToken)
                     .ConfigureAwait(false);
-                rawText = fnResult switch
-                {
-                    null => "{}",
-                    string s => s,
-                    JsonElement je => je.GetRawText(),
-                    _ => JsonSerializer.Serialize(fnResult, SentinelOpsJson.DefaultOptions)
-                };
+                rawText = ExtractToolResultText(fnResult, ref isError);
                 rawText = UnwrapToolResultEnvelope(rawText, ref isError);
             }
             else
@@ -246,6 +241,51 @@ public sealed class McpToolGateway
         }
     }
 
+    /// <summary>
+    /// Extracts text content from objects returned by <c>Microsoft.Agents.AI.Mcp</c>'s
+    /// <c>TaskAwareMcpClientAIFunction</c> (which projects <see cref="CallToolResult"/> into
+    /// <see cref="AIContent"/>, <see cref="AIContent"/>[], or a serialized <see cref="CallToolResult"/> <see cref="JsonElement"/>).
+    /// </summary>
+    public static string ExtractToolResultText(object? fnResult, ref bool isError)
+    {
+        switch (fnResult)
+        {
+            case null:
+                return "{}";
+            case string s:
+                return s;
+            case TextContent tc:
+                return tc.Text ?? "{}";
+            case CallToolResult ctr:
+                if (ctr.IsError == true)
+                {
+                    isError = true;
+                }
+                return ctr.Content?
+                    .OfType<TextContentBlock>()
+                    .Select(b => b.Text)
+                    .FirstOrDefault() ?? "{}";
+            case IEnumerable<AIContent> contents:
+            {
+                var texts = contents
+                    .OfType<TextContent>()
+                    .Select(t => t.Text)
+                    .Where(t => !string.IsNullOrEmpty(t))
+                    .ToArray();
+                return texts.Length switch
+                {
+                    0 => "{}",
+                    1 => texts[0]!,
+                    _ => string.Join("\n", texts)
+                };
+            }
+            case JsonElement je:
+                return je.GetRawText();
+            default:
+                return JsonSerializer.Serialize(fnResult, SentinelOpsJson.DefaultOptions);
+        }
+    }
+
     public static string UnwrapToolResultEnvelope(string rawText, ref bool isError)
     {
         if (string.IsNullOrWhiteSpace(rawText))
@@ -253,33 +293,72 @@ public sealed class McpToolGateway
             return "{}";
         }
 
+        var current = rawText;
+        for (var depth = 0; depth < 3; depth++)
+        {
+            var next = UnwrapSingleEnvelopeLayer(current, ref isError);
+            if (next is null || string.Equals(next, current, StringComparison.Ordinal))
+            {
+                break;
+            }
+            current = next;
+        }
+
+        return current;
+    }
+
+    private static string? UnwrapSingleEnvelopeLayer(string rawText, ref bool isError)
+    {
         try
         {
             using var doc = JsonDocument.Parse(rawText);
-            if (doc.RootElement.ValueKind != JsonValueKind.Object)
-            {
-                return rawText;
-            }
+            var root = doc.RootElement;
 
-            if (doc.RootElement.TryGetProperty("isError", out var errProp) && errProp.ValueKind == JsonValueKind.True)
+            if (root.ValueKind == JsonValueKind.Object)
             {
-                isError = true;
-            }
-
-            if (doc.RootElement.TryGetProperty("content", out var contentProp) &&
-                contentProp.ValueKind == JsonValueKind.Array)
-            {
-                foreach (var block in contentProp.EnumerateArray())
+                if (root.TryGetProperty("isError", out var errProp) && errProp.ValueKind == JsonValueKind.True)
                 {
-                    if (block.ValueKind == JsonValueKind.Object &&
-                        block.TryGetProperty("type", out var typeProp) &&
-                        string.Equals(typeProp.GetString(), "text", StringComparison.OrdinalIgnoreCase) &&
-                        block.TryGetProperty("text", out var textProp) &&
-                        textProp.ValueKind == JsonValueKind.String)
+                    isError = true;
+                }
+
+                // MCP CallToolResult envelope: { "content": [{ "type": "text", "text": "..." }], "isError": bool? }
+                if (root.TryGetProperty("content", out var contentProp) &&
+                    contentProp.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var block in contentProp.EnumerateArray())
                     {
-                        return textProp.GetString() ?? "{}";
+                        if (TryExtractTextBlock(block, out var blockText))
+                        {
+                            return blockText;
+                        }
                     }
                 }
+
+                // Polymorphic Microsoft.Extensions.AI TextContent envelope: { "$type": "text", "text": "..." }
+                if (TryExtractTextBlock(root, out var textContent, requireDollarType: true))
+                {
+                    return textContent;
+                }
+            }
+            else if (root.ValueKind == JsonValueKind.Array && root.GetArrayLength() > 0)
+            {
+                // Polymorphic AIContent[] envelope: [{ "$type": "text", "text": "..." }, ...]
+                var texts = new List<string>();
+                foreach (var item in root.EnumerateArray())
+                {
+                    if (!TryExtractTextBlock(item, out var itemText, requireDollarType: true))
+                    {
+                        return null;
+                    }
+                    texts.Add(itemText);
+                }
+
+                return texts.Count switch
+                {
+                    0 => null,
+                    1 => texts[0],
+                    _ => string.Join("\n", texts)
+                };
             }
         }
         catch (JsonException)
@@ -287,7 +366,35 @@ public sealed class McpToolGateway
             // Keep rawText unchanged when payload is plain text.
         }
 
-        return rawText;
+        return null;
+    }
+
+    private static bool TryExtractTextBlock(JsonElement element, out string text, bool requireDollarType = false)
+    {
+        text = string.Empty;
+        if (element.ValueKind != JsonValueKind.Object)
+        {
+            return false;
+        }
+
+        var isTextType =
+            (element.TryGetProperty("$type", out var dollarTypeProp) &&
+             dollarTypeProp.ValueKind == JsonValueKind.String &&
+             string.Equals(dollarTypeProp.GetString(), "text", StringComparison.OrdinalIgnoreCase)) ||
+            (!requireDollarType &&
+             element.TryGetProperty("type", out var typeProp) &&
+             typeProp.ValueKind == JsonValueKind.String &&
+             string.Equals(typeProp.GetString(), "text", StringComparison.OrdinalIgnoreCase));
+
+        if (!isTextType ||
+            !element.TryGetProperty("text", out var textProp) ||
+            textProp.ValueKind != JsonValueKind.String)
+        {
+            return false;
+        }
+
+        text = textProp.GetString() ?? "{}";
+        return true;
     }
 
     private static Dictionary<string, object?> DeserializeArgs(string json)
