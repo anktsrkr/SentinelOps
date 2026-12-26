@@ -316,6 +316,79 @@ public sealed class AgentsOrchestratorTests
             doc.RootElement.TryGetProperty("max_tokens", out var mt) && mt.GetInt32() >= 2048);
     }
 
+    private sealed class ThrowingChatClient(Exception ex) : IChatClient
+    {
+        public Task<ChatResponse> GetResponseAsync(
+            IEnumerable<ChatMessage> messages,
+            ChatOptions? options = null,
+            CancellationToken cancellationToken = default) => Task.FromException<ChatResponse>(ex);
+
+        public async IAsyncEnumerable<ChatResponseUpdate> GetStreamingResponseAsync(
+            IEnumerable<ChatMessage> messages,
+            ChatOptions? options = null,
+            [EnumeratorCancellation] CancellationToken cancellationToken = default)
+        {
+            await Task.CompletedTask;
+            throw ex;
+#pragma warning disable CS0162
+            yield break;
+#pragma warning restore CS0162
+        }
+
+        public object? GetService(Type serviceType, object? serviceKey = null) => null;
+        public void Dispose() { }
+    }
+
+    [Fact]
+    public async Task TriageFallsBackCleanlyWhenLlmThrowsJsonExceptionInsteadOfStallingAtAlertReceived()
+    {
+        var (kid, pem, jwks) = Es256KeyRing.GenerateKeyPairMaterial("agents-fallback-1");
+        var config = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["SENTINELOPS_JWKS_JSON"] = jwks,
+                ["SENTINELOPS_JWT_PRIVATE_KEY_PEM"] = pem,
+                ["SENTINELOPS_JWT_KEY_ID"] = kid,
+                ["MCP_BASE_URL"] = "https://mcp.stub.local",
+                ["AGENTS_SOAK_SECONDS"] = "0",
+                ["SKILLS_DIRECTORY"] = Path.Combine(AppContext.BaseDirectory, "skills")
+            })
+            .Build();
+
+        var options = new AgentsHostOptions(config);
+        using var authState = new AgentsAuthState(options);
+        var catalog = new AgentCardCatalog(options, authState);
+        var stubMcp = new StubMcpHttpHandler();
+        var gateway = new McpToolGateway(new StubHttpClientFactory(stubMcp), options, authState, NullLogger<McpToolGateway>.Instance);
+        var orchestrator = new IncidentOrchestrator(
+            options, gateway, catalog, new InProcessIncidentEventBus(), NullLogger<IncidentOrchestrator>.Instance,
+            chatClient: new ThrowingChatClient(new JsonException("Unexpected response shape from provider.")));
+
+        var now = DateTimeOffset.UtcNow;
+        var initial = new IncidentRecord(
+            Id: "INC-FALLBACK-001",
+            Title: "Checkout 5xx Spike after Release v2.3.8",
+            Status: IncidentStatus.AlertReceived,
+            Category: IncidentCategory.DeployRegression,
+            Severity: ContractValues.Severity.Critical,
+            ServiceName: "sentinelops-checkout",
+            StartedAt: now,
+            TokensUsed: 0,
+            TokenBudget: 12000,
+            Alert: new AlertEnvelope("fp-fb", "sentinelops-checkout", ContractValues.Severity.Critical,
+                "DivideByZeroException in TaxCalculator.cs:14", now, "trace-fb", new Dictionary<string, string>()),
+            DagNodes: [], DagEdges: [], Timeline: [], ScenarioId: "bad-deploy");
+
+        var result = await orchestrator.RunAlertAsync(initial);
+        Assert.True(result.Accepted);
+        Assert.Equal(IncidentStatus.AwaitingApproval, result.Incident.Status);
+        Assert.NotNull(result.Incident.Approval);
+        Assert.Contains(result.Incident.Timeline, e =>
+            e.Type == ContractValues.SseEventType.A2AMessage &&
+            e.Payload.TryGetValue("llmStatus", out var s) &&
+            s.GetString()?.StartsWith("fallback:JsonException", StringComparison.Ordinal) == true);
+    }
+
     private sealed class CallbackHttpHandler(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> fn) : HttpMessageHandler
     {
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>

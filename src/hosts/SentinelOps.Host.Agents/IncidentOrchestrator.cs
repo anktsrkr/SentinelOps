@@ -97,24 +97,54 @@ public sealed class IncidentOrchestrator
             .Build();
 
         IncidentRecord? resultIncident = null;
+        string? workflowError = null;
         await using var run = await InProcessExecution
             .RunStreamingAsync(workflow, initialIncident, CheckpointManager.Default, cancellationToken: cancellationToken)
             .ConfigureAwait(false);
 
         await foreach (var evt in run.WatchStreamAsync(cancellationToken).ConfigureAwait(false))
         {
-            if (evt is WorkflowOutputEvent output && output.Data is IncidentRecord rec)
+            switch (evt)
             {
-                resultIncident = rec;
+                case WorkflowOutputEvent output when output.Data is IncidentRecord rec:
+                    resultIncident = rec;
+                    break;
+                case ExecutorFailedEvent failed:
+                    workflowError = SecretScrubber.Scrub($"Executor '{failed.ExecutorId}' failed: {failed.Data?.GetType().Name}: {failed.Data?.Message}");
+                    _logger.LogError("Workflow executor failed: {Error}", workflowError);
+                    break;
+                case WorkflowErrorEvent err:
+                    workflowError = SecretScrubber.Scrub($"Workflow error: {err.Exception?.GetType().Name}: {err.Exception?.Message}");
+                    _logger.LogError("Workflow error: {Error}", workflowError);
+                    break;
             }
         }
 
-        resultIncident ??= runContext.Current;
+        if (workflowError is not null || resultIncident is null)
+        {
+            var errMsg = workflowError ?? "Workflow completed without producing an incident output.";
+            runContext.LastError = errMsg;
+            var escalated = runContext.Current with { Status = IncidentStatus.EscalatedHuman };
+            await PersistAndEmitAsync(escalated, ContractValues.SseEventType.IncidentEscalated, errMsg, runContext.Timeline, cancellationToken)
+                .ConfigureAwait(false);
+            return new OrchestratorResult(false, escalated with { Timeline = runContext.Timeline }, runContext.AuditEntries, errMsg);
+        }
+
         if (resultIncident.Status == IncidentStatus.AwaitingApproval && resultIncident.Approval is not null)
         {
             // Explicitly validate the RequestPort gate contract (paused for external ApprovalDecision).
             _ = approvalPort;
             return new OrchestratorResult(true, resultIncident with { Timeline = runContext.Timeline }, runContext.AuditEntries);
+        }
+
+        if (resultIncident.Plan is not { Actions.Count: > 0 })
+        {
+            var errMsg = "Remediation workflow completed without a plan; aborting verification.";
+            runContext.LastError = errMsg;
+            var escalated = resultIncident with { Status = IncidentStatus.EscalatedHuman };
+            await PersistAndEmitAsync(escalated, ContractValues.SseEventType.IncidentEscalated, errMsg, runContext.Timeline, cancellationToken)
+                .ConfigureAwait(false);
+            return new OrchestratorResult(false, escalated with { Timeline = runContext.Timeline }, runContext.AuditEntries, errMsg);
         }
 
         // Tier 0/1 reversible auto-execution flows directly through verification & postmortem workflow.
@@ -123,12 +153,32 @@ public sealed class IncidentOrchestrator
             .RunStreamingAsync(verifyWorkflow, resultIncident, cancellationToken: cancellationToken)
             .ConfigureAwait(false);
 
+        string? verifyError = null;
         await foreach (var evt in vRun.WatchStreamAsync(cancellationToken).ConfigureAwait(false))
         {
-            if (evt is WorkflowOutputEvent output && output.Data is IncidentRecord rec)
+            switch (evt)
             {
-                resultIncident = rec;
+                case WorkflowOutputEvent output when output.Data is IncidentRecord rec:
+                    resultIncident = rec;
+                    break;
+                case ExecutorFailedEvent failed:
+                    verifyError = SecretScrubber.Scrub($"Verification executor '{failed.ExecutorId}' failed: {failed.Data?.GetType().Name}: {failed.Data?.Message}");
+                    _logger.LogError("Verification executor failed: {Error}", verifyError);
+                    break;
+                case WorkflowErrorEvent err:
+                    verifyError = SecretScrubber.Scrub($"Verification workflow error: {err.Exception?.GetType().Name}: {err.Exception?.Message}");
+                    _logger.LogError("Verification workflow error: {Error}", verifyError);
+                    break;
             }
+        }
+
+        if (verifyError is not null)
+        {
+            runContext.LastError = verifyError;
+            var escalated = resultIncident with { Status = IncidentStatus.EscalatedHuman };
+            await PersistAndEmitAsync(escalated, ContractValues.SseEventType.IncidentEscalated, verifyError, runContext.Timeline, cancellationToken)
+                .ConfigureAwait(false);
+            return new OrchestratorResult(false, escalated with { Timeline = runContext.Timeline }, runContext.AuditEntries, verifyError);
         }
 
         return new OrchestratorResult(true, resultIncident with { Timeline = runContext.Timeline }, runContext.AuditEntries);
@@ -190,9 +240,19 @@ public sealed class IncidentOrchestrator
 
         await foreach (var evt in run.WatchStreamAsync(cancellationToken).ConfigureAwait(false))
         {
-            if (evt is WorkflowOutputEvent output && output.Data is IncidentRecord rec)
+            switch (evt)
             {
-                finalIncident = rec;
+                case WorkflowOutputEvent output when output.Data is IncidentRecord rec:
+                    finalIncident = rec;
+                    break;
+                case ExecutorFailedEvent failed:
+                    runContext.LastError = SecretScrubber.Scrub($"Resume executor '{failed.ExecutorId}' failed: {failed.Data?.GetType().Name}: {failed.Data?.Message}");
+                    _logger.LogError("Resume executor failed: {Error}", runContext.LastError);
+                    break;
+                case WorkflowErrorEvent err:
+                    runContext.LastError = SecretScrubber.Scrub($"Resume workflow error: {err.Exception?.GetType().Name}: {err.Exception?.Message}");
+                    _logger.LogError("Resume workflow error: {Error}", runContext.LastError);
+                    break;
             }
         }
 
@@ -238,6 +298,7 @@ public sealed class IncidentOrchestrator
             DagNodes = BuildDag(current, "triage", "active", skillName, TierForCategory(category)),
             DagEdges = BuildEdges("e-a-t")
         };
+        ctx.Current = current;
         await PersistAndEmitAsync(current, ContractValues.SseEventType.StageStarted, "Triaging alert with a2a-triage.", ctx.Timeline, ct).ConfigureAwait(false);
 
         var (triageSummary, triageTokens) = await RunGuardedTextAgentAsync(
@@ -248,6 +309,7 @@ public sealed class IncidentOrchestrator
             entry => RecordAuditAsync(ctx, entry, ct),
             fallback: $"{category} affecting {current.Alert.ServiceName} ({current.Alert.Severity}): {current.Alert.Summary}",
             includeSkills: false,
+            ctx,
             ct).ConfigureAwait(false);
 
         var tokens = await ConsumeTokensAsync(current.Id, current.TokensUsed, current.TokenBudget, triageTokens, ct).ConfigureAwait(false);
@@ -264,7 +326,7 @@ public sealed class IncidentOrchestrator
 
         await PublishEventAsync(
             current.Id, ContractValues.SseEventType.A2AMessage, IncidentStatus.Triaging,
-            new { from = "orchestrator", to = "a2a-triage", category = category.ToString() },
+            new { from = "orchestrator", to = "a2a-triage", category = category.ToString(), llmStatus = ctx.LastLlmStatus ?? "ok" },
             current.Alert.TraceCorrelationId, ctx.Timeline, ct).ConfigureAwait(false);
 
         ctx.Current = current;
@@ -333,6 +395,7 @@ public sealed class IncidentOrchestrator
             entry => RecordAuditAsync(ctx, entry, ct),
             fallback: DefaultRcaSummary(category),
             includeSkills: false,
+            ctx,
             ct).ConfigureAwait(false);
 
         var tokens = await ConsumeTokensAsync(current.Id, current.TokensUsed, current.TokenBudget, rcaTokens, ct).ConfigureAwait(false);
@@ -373,6 +436,7 @@ public sealed class IncidentOrchestrator
             entry => RecordAuditAsync(ctx, entry, ct),
             fallback: $"Apply {action.ToolName} via {skillName} with paired rollback {action.RollbackToolName}.",
             includeSkills: true,
+            ctx,
             ct).ConfigureAwait(false);
 
         var tokens = await ConsumeTokensAsync(current.Id, current.TokensUsed, current.TokenBudget, planTokens, ct).ConfigureAwait(false);
@@ -537,6 +601,7 @@ public sealed class IncidentOrchestrator
             entry => RecordAuditAsync(ctx, entry, ct),
             fallback: $"### Postmortem: {incident.Id}\n- **Action:** `{action.ToolName}` via `{incident.Plan?.SkillName}`.\n- **Outcome:** {(recovered ? "SLO recovered" : "Escalated for human review")} (err={errorRatePct:F2}%, p95={p95LatencyMs:F0}ms).",
             includeSkills: true,
+            ctx,
             ct).ConfigureAwait(false);
         _agentCatalog.RecordTask("a2a-postmortem", "completed");
 
@@ -591,10 +656,12 @@ public sealed class IncidentOrchestrator
         Func<PolicyAuditEntry, ValueTask> auditSink,
         string fallback,
         bool includeSkills,
+        IncidentRunContext ctx,
         CancellationToken cancellationToken)
     {
         if (_chatClient is null)
         {
+            ctx.LastLlmStatus = "unconfigured";
             return (fallback, 0);
         }
 
@@ -626,11 +693,14 @@ public sealed class IncidentOrchestrator
             var response = await agent.RunAsync(prompt, cancellationToken: cancellationToken).ConfigureAwait(false);
             var text = SecretScrubber.Scrub(response.Text?.Trim() ?? string.Empty);
             var tokens = (int)(response.Usage?.TotalTokenCount ?? 0);
+            ctx.LastLlmStatus = string.IsNullOrWhiteSpace(text) ? "fallback:empty_output" : "ok";
             return (string.IsNullOrWhiteSpace(text) ? fallback : text, Math.Max(0, tokens));
         }
-        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or InvalidOperationException or System.ClientModel.ClientResultException)
+        catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
         {
-            _logger.LogWarning("LLM agent {AgentId} fallback activated ({ErrorType}).", agentId, ex.GetType().Name);
+            var safeMsg = SecretScrubber.Scrub(ex.Message.Length > 240 ? ex.Message[..240] : ex.Message);
+            ctx.LastLlmStatus = $"fallback:{ex.GetType().Name}:{safeMsg}";
+            _logger.LogWarning("LLM agent {AgentId} fallback activated ({ErrorType}): {Error}", agentId, ex.GetType().Name, safeMsg);
             return (fallback, 0);
         }
     }
@@ -863,6 +933,7 @@ public sealed class IncidentOrchestrator
         public List<PolicyAuditEntry> AuditEntries { get; } = [];
         public List<SseEvent> Timeline { get; } = initial.Timeline.ToList();
         public string? LastError { get; set; }
+        public string? LastLlmStatus { get; set; }
     }
 
     private sealed class StageExecutor<TIn, TOut>(

@@ -216,6 +216,12 @@ public static class WebHostExtensions
                 incident = dispatch.Incident;
                 await state.SaveIncidentAsync(incident, ct).ConfigureAwait(false);
             }
+            else if (!dispatch.Accepted)
+            {
+                incident = incident with { Status = IncidentStatus.EscalatedHuman };
+                await state.SaveIncidentAsync(incident, ct).ConfigureAwait(false);
+                await EmitEscalatedAsync(state, incident, dispatch.Error ?? "Agents dispatch failed.", ct).ConfigureAwait(false);
+            }
             if (dispatch.AuditEntries is { Count: > 0 })
             {
                 await state.AppendAuditEntriesAsync(dispatch.AuditEntries, ct).ConfigureAwait(false);
@@ -316,6 +322,12 @@ public static class WebHostExtensions
                             if (dispatched.Incident is not null)
                             {
                                 await state.SaveIncidentAsync(dispatched.Incident, ct).ConfigureAwait(false);
+                            }
+                            else if (!dispatched.Accepted)
+                            {
+                                var escalated = incident with { Status = IncidentStatus.EscalatedHuman };
+                                await state.SaveIncidentAsync(escalated, ct).ConfigureAwait(false);
+                                await EmitEscalatedAsync(state, escalated, dispatched.Error ?? "Agents dispatch failed.", ct).ConfigureAwait(false);
                             }
                             if (dispatched.AuditEntries is { Count: > 0 })
                             {
@@ -605,6 +617,20 @@ public static class WebHostExtensions
         var evt = new SseEvent(
             $"evt-{Guid.NewGuid():N}"[..16], incident.Id,
             ContractValues.SseEventType.AlertReceived, IncidentStatus.AlertReceived,
+            payload, DateTimeOffset.UtcNow, TraceCorrelationId: incident.Alert.TraceCorrelationId);
+        await state.PublishEventAsync(evt, ct).ConfigureAwait(false);
+    }
+
+    private static async Task EmitEscalatedAsync(WebStateService state, IncidentRecord incident, string error, CancellationToken ct)
+    {
+        var payload = new Dictionary<string, JsonElement>
+        {
+            ["error"] = JsonSerializer.SerializeToElement(error),
+            ["status"] = JsonSerializer.SerializeToElement(IncidentStatus.EscalatedHuman.ToString())
+        };
+        var evt = new SseEvent(
+            $"evt-{Guid.NewGuid():N}"[..16], incident.Id,
+            ContractValues.SseEventType.IncidentEscalated, IncidentStatus.EscalatedHuman,
             payload, DateTimeOffset.UtcNow, TraceCorrelationId: incident.Alert.TraceCorrelationId);
         await state.PublishEventAsync(evt, ct).ConfigureAwait(false);
     }
